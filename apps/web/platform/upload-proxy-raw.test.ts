@@ -28,7 +28,7 @@ function makeUpstreamRequest() {
 }
 
 describe("proxyUploadRaw", () => {
-  it("streams a large body without a headers timeout", async () => {
+  it("streams a body larger than the middleware limit without a headers timeout", async () => {
     const upstream = makeUpstreamRequest();
     upstream.respond(201, "ok");
     let captured: { url: URL; options: { method: string; headers: Record<string, string> } } | null = null;
@@ -37,7 +37,7 @@ describe("proxyUploadRaw", () => {
       return upstream.request;
     });
 
-    const bodySize = 2 * 1024 * 1024;
+    const bodySize = 12 * 1024 * 1024;
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new Uint8Array(bodySize));
@@ -87,6 +87,28 @@ describe("proxyUploadRaw", () => {
     );
     expect(response.status).toBe(204);
     expect(upstream.setTimeout).toHaveBeenCalledWith(0);
+  });
+
+  it("uses the development backend fallback", async () => {
+    const upstream = makeUpstreamRequest();
+    upstream.respond(200, "ok");
+    let capturedURL = "";
+    const httpRequest = vi.fn((url: URL) => {
+      capturedURL = url.toString();
+      return upstream.request;
+    });
+    const response = await proxyUploadRaw(
+      new Request("https://app.test/api/upload-file", {
+        method: "POST",
+        body: "small",
+      }),
+      {
+        httpRequest,
+        env: { NODE_ENV: "development", BACKEND_PORT: "9090" },
+      },
+    );
+    expect(response.status).toBe(200);
+    expect(capturedURL).toBe("http://localhost:9090/api/upload-file");
   });
 
   it("returns 400 when a POST has no body", async () => {

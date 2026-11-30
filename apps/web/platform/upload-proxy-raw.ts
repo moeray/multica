@@ -7,7 +7,10 @@ import { request as httpsRequest } from "node:https";
 import { Readable } from "node:stream";
 import type { ReadableStream as NodeReadableStream } from "node:stream/web";
 
-import { resolveRemoteApiUrl } from "../config/runtime-urls";
+import {
+  resolveDevRemoteApiUrl,
+  resolveRemoteApiUrl,
+} from "../config/runtime-urls";
 
 type RuntimeEnv = Record<string, string | undefined>;
 type RequestFn = (
@@ -51,7 +54,9 @@ export async function proxyUploadRaw(
   const env = deps.env ?? process.env;
   const baseUrl = deps.resolveBaseUrl
     ? deps.resolveBaseUrl(env)
-    : resolveRemoteApiUrl(env);
+    : env.NODE_ENV === "development"
+      ? resolveDevRemoteApiUrl(env)
+      : resolveRemoteApiUrl(env);
   if (!baseUrl) {
     return Response.json(
       { error: "file upload backend is not configured" },

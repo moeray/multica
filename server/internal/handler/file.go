@@ -504,7 +504,11 @@ func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 			ContentType:  contentType,
 			SizeBytes:    sizeBytes,
 		}
-		if dimensions, ok := readUploadedImageDimensions(file, contentType); ok {
+		if dimensions, ok, err := imagemetadata.ReadDimensionsFrom(file, maxImageMetadataBytes); err != nil {
+			slog.Error("failed to read image metadata", "error", err)
+			writeError(w, http.StatusInternalServerError, "failed to read file")
+			return
+		} else if ok {
 			params.Width = pgtype.Int4{Int32: dimensions.Width, Valid: true}
 			params.Height = pgtype.Int4{Int32: dimensions.Height, Valid: true}
 		}
@@ -740,27 +744,6 @@ func (h *Handler) uploadStoredFile(ctx context.Context, key string, file io.Read
 }
 
 const maxImageMetadataBytes = 512 << 10
-
-// readUploadedImageDimensions reads only the bounded prefix needed by
-// image.DecodeConfig, then restores the reader so the full file still streams
-// to storage. Large images keep their dimensions without buffering the body.
-func readUploadedImageDimensions(file io.ReadSeeker, contentType string) (imagemetadata.Size, bool) {
-	if !strings.HasPrefix(contentType, "image/") {
-		return imagemetadata.Size{}, false
-	}
-	buf := make([]byte, maxImageMetadataBytes)
-	n, readErr := io.ReadFull(file, buf)
-	if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil {
-		return imagemetadata.Size{}, false
-	}
-	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
-		return imagemetadata.Size{}, false
-	}
-	if n == 0 {
-		return imagemetadata.Size{}, false
-	}
-	return imagemetadata.Dimensions(buf[:n])
-}
 
 // ListAttachments — GET /api/issues/{id}/attachments
 func (h *Handler) ListAttachments(w http.ResponseWriter, r *http.Request) {

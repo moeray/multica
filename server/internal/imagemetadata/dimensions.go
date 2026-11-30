@@ -4,10 +4,12 @@ package imagemetadata
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"math"
 )
 
@@ -28,6 +30,29 @@ func Dimensions(data []byte) (Size, bool) {
 		width, height = height, width
 	}
 	return Size{Width: width, Height: height}, true
+}
+
+// ReadDimensionsFrom reads at most maxBytes from the start of file, parses the
+// image header, and rewinds the reader to the start. It returns an error when
+// the reader cannot be rewound, so callers never stream a partially consumed
+// upload.
+func ReadDimensionsFrom(file io.ReadSeeker, maxBytes int) (Size, bool, error) {
+	if maxBytes <= 0 {
+		return Size{}, false, fmt.Errorf("image metadata byte limit must be positive")
+	}
+	buf := make([]byte, maxBytes)
+	n, readErr := io.ReadFull(file, buf)
+	if _, seekErr := file.Seek(0, io.SeekStart); seekErr != nil {
+		return Size{}, false, fmt.Errorf("rewind image metadata reader: %w", seekErr)
+	}
+	if readErr != nil && readErr != io.EOF && readErr != io.ErrUnexpectedEOF {
+		return Size{}, false, fmt.Errorf("read image metadata: %w", readErr)
+	}
+	if n == 0 {
+		return Size{}, false, nil
+	}
+	size, ok := Dimensions(buf[:n])
+	return size, ok, nil
 }
 
 // JPEGOrientation returns the EXIF orientation (1-8) of a JPEG, or 1 when the
