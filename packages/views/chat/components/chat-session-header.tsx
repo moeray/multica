@@ -120,6 +120,17 @@ export function ChatSessionHeader({
     blurCommitTimeoutRef.current = null;
   };
 
+  // Switching conversations must not carry an open editor or a draft from the
+  // previous chat into the next one.
+  useEffect(() => {
+    setEditing(false);
+    setDraft(session.title ?? "");
+    if (blurCommitTimeoutRef.current !== null) {
+      clearTimeout(blurCommitTimeoutRef.current);
+      blurCommitTimeoutRef.current = null;
+    }
+  }, [session.id, session.title]);
+
   const startRename = () => {
     clearPendingBlurCommit();
     isComposingRef.current = false;

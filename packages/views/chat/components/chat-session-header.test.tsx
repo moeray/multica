@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { I18nProvider } from "@multica/core/i18n/react";
 import type { Agent, ChatSession } from "@multica/core/types";
 import enChat from "../../locales/en/chat.json";
@@ -80,14 +80,11 @@ describe("ChatSessionHeader breadcrumb", () => {
       </I18nProvider>,
     );
 
-    const header = within(screen.getByRole("banner"));
-    const agentLink = header.getByRole("link", { name: "Lambda" });
-    expect(agentLink).toHaveAttribute("href", "/agents/agent-1");
-    const title = header.getByRole("button", { name: "Original title" });
-    expect(agentLink).not.toContainElement(title);
+    expect(screen.getByText("Lambda")).toBeInTheDocument();
     expect(
-      agentLink.compareDocumentPosition(title) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
+      screen.getByRole("button", { name: "Original title" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
   });
 
   it("opens the agent's settings from the ⋯ menu", () => {
@@ -98,9 +95,10 @@ describe("ChatSessionHeader breadcrumb", () => {
       </I18nProvider>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
-    fireEvent.click(screen.getByRole("menuitem", { name: "Agent settings" }));
-    expect(pushMock).toHaveBeenCalledWith("/agents/agent-1?view=general");
+    fireEvent.click(screen.getByRole("button", { name: "Chat actions" }));
+    expect(
+      screen.getByRole("link", { name: "Agent settings" }),
+    ).toHaveAttribute("href", "/agents/agent-1");
   });
 
   it("offers no agent settings when the chat's agent is unavailable", () => {
@@ -110,7 +108,7 @@ describe("ChatSessionHeader breadcrumb", () => {
       </I18nProvider>,
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "More actions" }));
+    fireEvent.click(screen.getByRole("button", { name: "Chat actions" }));
     expect(screen.getByRole("menuitem", { name: "Rename chat" })).toBeInTheDocument();
     expect(
       screen.queryByRole("menuitem", { name: "Agent settings" }),
@@ -124,9 +122,10 @@ describe("ChatSessionHeader breadcrumb", () => {
       </I18nProvider>,
     );
 
-    const header = within(screen.getByRole("banner"));
-    expect(header.queryByRole("link")).not.toBeInTheDocument();
-    expect(header.getByRole("button", { name: "Original title" })).toBeInTheDocument();
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: "Original title" }),
+    ).toBeInTheDocument();
   });
 });
 

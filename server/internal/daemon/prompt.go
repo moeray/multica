@@ -1003,13 +1003,6 @@ func buildChatPromptWithOptions(task Task, opts promptOpts) string {
 		if task.PriorSessionID != "" && task.ChatResumeMessage != nil {
 			message = *task.ChatResumeMessage
 		}
-		fmt.Fprintf(&b, "User message:\n%s\n", message)
-	}
-	if !opts.omitChatMessage {
-		message := task.ChatMessage
-		if task.PriorSessionID != "" && task.ChatResumeMessage != nil {
-			message = *task.ChatResumeMessage
-		}
 		// Mirrored messages belong to this turn but were written by the platform, so
 		// they are rendered as context ABOVE the member's own words and never mixed
 		// into them. This is the per-turn position: the whole chat prompt is the new

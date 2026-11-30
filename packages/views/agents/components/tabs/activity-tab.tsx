@@ -159,7 +159,7 @@ export function AgentWorkSections({
       );
   }, [snapshot, agent.id]);
 
-  // Most recent terminal tasks. Includes cancelled 鈥?users searching
+  // Most recent terminal tasks. Includes cancelled — users searching
   // "what just happened" want to see cancellations alongside completions
   // and failures. Chat sessions filtered out for the same reason as above.
   const recentTasksAll = useMemo(() => {
@@ -246,7 +246,7 @@ export function AgentPerformanceSummary({ agent }: { agent: Agent }) {
           label={t(($) => $.tab_body.activity.success_label)}
         />
         <Metric
-          value={avgDurationMs > 0 ? formatDurationMs(avgDurationMs) : "-"}
+          value={avgDurationMs > 0 ? formatDurationMs(avgDurationMs) : "\u2014"}
           label={t(($) => $.tab_body.activity.avg_duration_label)}
         />
         <Metric
@@ -308,7 +308,7 @@ export function SuccessRate({
     <Tooltip>
       <TooltipTrigger render={<span tabIndex={0} />}>
         {rate === null
-          ? "-"
+          ? "\u2014"
           : labelled
             ? t(($) => $.tab_body.activity.success_pct, { percent: rate })
             : `${rate}%`}
@@ -586,7 +586,7 @@ function TaskTitle({ task, title }: { task: AgentTask; title: string }) {
     return <span className="min-w-0 truncate text-body">{title}</span>;
   }
   // The snapshot lets the row stay anchored on issue.title while the user
-  // can still dwell to see the trigger context 鈥?the same pattern as GitHub
+  // can still dwell to see the trigger context — the same pattern as GitHub
   // Actions surfacing the commit message on hover.
   return (
     <Tooltip>
@@ -623,7 +623,7 @@ function OpenIssueIconLink({ issueRef }: { issueRef: IssueRouteRef }) {
 }
 
 // The rows are intentionally non-clickable so neither destination is
-// privileged 鈥?issue detail and transcript are equally valid follow-ups.
+// privileged — issue detail and transcript are equally valid follow-ups.
 // focus-within keeps the action slot reachable for keyboard users; touch
 // screens have no hover, so there the slot stays visible.
 const HOVER_ACTIONS_CLASS =
@@ -645,7 +645,7 @@ function LiveTaskRow({
     useTaskRowModel(task);
   const Icon = cfg.icon;
   const isRunning = task.status === "running";
-  // Queued tasks have no messages yet 鈥?hiding the transcript button avoids
+  // Queued tasks have no messages yet — hiding the transcript button avoids
   // a guaranteed "No execution data recorded." dialog open.
   const showTranscript = task.status !== "queued";
   const showCancel =
@@ -658,7 +658,7 @@ function LiveTaskRow({
     setCancelling(true);
     try {
       await api.cancelTaskById(task.id);
-      // No manual invalidate needed 鈥?the task:cancelled WS event flows
+      // No manual invalidate needed — the task:cancelled WS event flows
       // through useRealtimeSync's `task:` prefix path which already
       // invalidates snapshot + per-agent + per-issue task lists.
     } catch (e) {
@@ -730,7 +730,7 @@ function LiveTaskRow({
               <span className="text-destructive">{failureLabel}</span>
             </>
           )}
-          {/* Accountable member (MUL-4302 搂9): whose behalf this run is on.
+          {/* Accountable member (MUL-4302 §9): whose behalf this run is on.
               A leading separator keeps the avatar on the same middot rhythm as
               the rest of the meta line instead of glued to the duration. The
               guard mirrors the badge's own render condition (avatar-only needs
@@ -843,14 +843,14 @@ const RecentTaskRow = memo(function RecentTaskRow({
           </span>
         )}
       </div>
-      {/* Accountable member (MUL-4302 搂9): whose behalf this run is on. */}
+      {/* Accountable member (MUL-4302 §9): whose behalf this run is on. */}
       {task.attribution?.initiator && (
         <AttributionBadge attribution={task.attribution} variant="avatar" />
       )}
       <span className="shrink-0 text-caption text-muted-foreground">
         <span className={cfg.color}>{statusLabel}</span>
         <Sep />
-        {task.completed_at ? timeAgo(task.completed_at) : "-"}
+        {task.completed_at ? timeAgo(task.completed_at) : "\u2014"}
         {durationText && (
           <span className="hidden sm:inline">
             <Sep />
@@ -915,7 +915,7 @@ function activeTaskTimeText(task: AgentTask, t: AgentsT, timeAgo: TimeAgoFn): st
  * aligned across rows.
  */
 export function formatDurationMs(ms: number): string {
-  if (ms <= 0) return "-";
+  if (ms <= 0) return "\u2014";
   if (ms < 60_000) {
     return `${Math.max(1, Math.round(ms / 1000))}s`;
   }

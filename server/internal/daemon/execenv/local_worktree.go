@@ -556,7 +556,7 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 // have no way to get them back. Committing first turns "the agent edited files"
 // into "the branch has a commit", which is the delivery contract for this mode.
 //
-// That holds for an agent that never commits 鈥?its uncommitted files ARE its
+// That holds for an agent that never commits — its uncommitted files ARE its
 // work. An agent that made commits of its own this turn has already chosen
 // what to deliver, and what it left out is usually left out on purpose:
 // generated output, scratch files, a one-off helper. Committing those onto the
@@ -567,8 +567,9 @@ func PrepareLocalWorktree(params LocalWorktreeParams, logger *slog.Logger) (*Loc
 // (buildWorktreeBranchBlock), so which side of it a turn lands on is the
 // agent's decision, not a guess made here.
 //
-// If that commit 鈥?or that save 鈥?cannot be made 鈥?a repo with commit.gpgSign
-// and no signing key available to the daemon, a full disk, a ref lock we lost 鈥?// Finalize returns an error and DELIBERATELY LEAVES THE WORKTREE IN PLACE.
+// If that commit — or that save — cannot be made — a repo with commit.gpgSign
+// and no signing key available to the daemon, a full disk, a ref lock we lost —
+// Finalize returns an error and DELIBERATELY LEAVES THE WORKTREE IN PLACE.
 // Removing it would be the one operation in this file that destroys work with
 // no way back, and a warning in the daemon log is not an acceptable substitute
 // for the user's changes. The surviving worktree stays registered in the

@@ -112,8 +112,15 @@ func TestRunAttachmentDownloadWritesBasenameIntoOutputDir(t *testing.T) {
 	if strings.Contains(out, "../") {
 		t.Fatalf("stdout path should use sanitized basename, got %q", out)
 	}
-	if !strings.Contains(out, `"filename": "report.txt"`) || !strings.Contains(out, dest) {
-		t.Fatalf("stdout = %q, want JSON with sanitized file path", out)
+	var payload struct {
+		Filename string `json:"filename"`
+		Path     string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(out), &payload); err != nil {
+		t.Fatalf("stdout is not JSON: %v (%q)", err, out)
+	}
+	if payload.Filename != "report.txt" || payload.Path != dest {
+		t.Fatalf("stdout = %q, want filename report.txt and path %q", out, dest)
 	}
 	if !strings.Contains(errOut, "Downloaded:") || !strings.Contains(errOut, dest) {
 		t.Fatalf("stderr = %q, want downloaded path", errOut)
