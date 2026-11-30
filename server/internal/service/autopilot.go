@@ -1534,9 +1534,6 @@ func (s *AutopilotService) SyncRunFromTask(ctx context.Context, task db.AgentTas
 			ID:     run.ID,
 			Result: result,
 		})
-			ID:     run.ID,
-			Result: result,
-		})
 		if err != nil {
 			slog.Warn("failed to complete autopilot run from task", "run_id", util.UUIDToString(run.ID), "error", err)
 			return

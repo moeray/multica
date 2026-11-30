@@ -215,17 +215,17 @@ var concurrentIndexCleanups = map[string]string{
 	"602_wecom_install_session_request_idx":                     "idx_wecom_install_session_request",
 	"601_wecom_install_session_due_idx":                         "idx_wecom_install_session_due",
 	"594_agent_task_process_cleanup_index":                      "idx_agent_task_queue_process_cleanup",
-	"603_agent_task_review_dedupe_key_index_v2":                 "idx_agent_task_queue_review_dedupe_key_v2",
-	"601_agent_task_review_dedupe_key_index":                    "idx_agent_task_queue_review_dedupe_key",
-	"606_chat_message_context_task_index":                       "idx_chat_message_context_task",
-	"598_chat_message_dedupe_key_index":                         "idx_chat_message_dedupe_key",
-	"594_inbox_item_dedupe_key_index":                           "idx_inbox_item_dedupe_key",
-	"591_inbox_lark_delivery_target_index":                      "idx_inbox_lark_delivery_target",
-	"590_inbox_lark_delivery_member_index":                      "idx_inbox_lark_delivery_member",
-	"589_inbox_lark_delivery_due_index":                         "idx_inbox_lark_delivery_due",
-	"588_inbox_lark_delivery_idempotency_index":                 "idx_inbox_lark_delivery_idempotency",
-	"586_inbox_lark_destination_member_index":                   "idx_inbox_lark_destination_member",
-	"584_channel_installation_inbox_member_index":               "idx_channel_installation_inbox_member",
+	"782_agent_task_review_dedupe_key_index_v2":                 "idx_agent_task_queue_review_dedupe_key_v2",
+	"780_agent_task_review_dedupe_key_index":                    "idx_agent_task_queue_review_dedupe_key",
+	"785_chat_message_context_task_index":                       "idx_chat_message_context_task",
+	"777_chat_message_dedupe_key_index":                         "idx_chat_message_dedupe_key",
+	"773_inbox_item_dedupe_key_index":                           "idx_inbox_item_dedupe_key",
+	"770_inbox_lark_delivery_target_index":                      "idx_inbox_lark_delivery_target",
+	"769_inbox_lark_delivery_member_index":                      "idx_inbox_lark_delivery_member",
+	"768_inbox_lark_delivery_due_index":                         "idx_inbox_lark_delivery_due",
+	"767_inbox_lark_delivery_idempotency_index":                 "idx_inbox_lark_delivery_idempotency",
+	"765_inbox_lark_destination_member_index":                   "idx_inbox_lark_destination_member",
+	"763_channel_installation_inbox_member_index":               "idx_channel_installation_inbox_member",
 	"563_search_index_change_changed_at_index":                  "idx_search_index_change_changed_at",
 	"562_search_index_change_workspace_index":                   "idx_search_index_change_workspace_xid",
 	"552_agent_task_history_page_index":                         "idx_agent_task_queue_history_page",
@@ -424,7 +424,7 @@ var concurrentIndexCleanups = map[string]string{
 	"418_seat_capacity_due_index":                               "idx_seat_capacity_outbox_due",
 	"419_seat_capacity_share_join_index":                        "idx_seat_capacity_outbox_share_join",
 	"421_channel_chat_active_route_index":                       "idx_channel_chat_session_binding_active_route",
-	"596_channel_chat_active_session_index":                     "idx_channel_chat_session_binding_active_session",
+	"775_channel_chat_active_session_index":                     "idx_channel_chat_session_binding_active_session",
 	"423_channel_task_delivery_pkey_index":                      "channel_task_delivery_pkey",
 	"426_channel_outbound_message_id_index":                     "idx_channel_outbound_message_id",
 	"428_channel_task_delivery_binding_index":                   "idx_channel_task_delivery_binding",
@@ -458,15 +458,14 @@ var concurrentDownIndexCleanups = map[string]string{
 	"740_task_usage_hourly_drop_legacy_key":                 "uq_task_usage_hourly_key",
 	"741_task_usage_hourly_dirty_drop_legacy_key":           "uq_task_usage_hourly_dirty_key",
 	"730_drop_remote_app_connection_owner_idx":              "uq_remote_app_connection_owner",
-	"604_drop_agent_task_review_dedupe_key_v1":              "idx_agent_task_queue_review_dedupe_key",
-	"598_chat_message_dedupe_key_index":                     "idx_chat_message_dedupe_key",
+	"783_drop_agent_task_review_dedupe_key_v1":              "idx_agent_task_queue_review_dedupe_key",
 	"144_drop_agent_task_queue_chat_pending_v1":             "idx_agent_task_queue_chat_pending",
 	"171_drop_legacy_label_namespace_index":                 "issue_label_workspace_name_lower_idx",
 	"256_drop_agent_task_queue_chat_pending_v2":             "idx_agent_task_queue_chat_pending_v2",
 	"258_drop_pending_issue_agent_v1":                       "idx_one_pending_task_per_issue_agent",
 	"262_drop_agent_task_queue_terminal_completed_at_v1":    "idx_agent_task_queue_terminal_completed_at",
 	"422_channel_chat_route_history":                        "channel_chat_session_binding_installation_id_channel_chat_i_key",
-	"595_channel_chat_session_history":                      "channel_chat_session_binding_chat_session_id_key",
+	"774_channel_chat_session_history":                      "channel_chat_session_binding_chat_session_id_key",
 	"300_drop_redundant_issue_workspace_number_index":       "idx_issue_workspace_number",
 	"301_drop_redundant_sys_cron_job_plan_index":            "idx_sys_cron_exec_job_plan",
 	"302_drop_redundant_channel_chat_session_binding_index": "idx_channel_chat_session_binding_session",
@@ -504,8 +503,8 @@ var preRollbackHooks = func() map[string]preMigrationHook {
 	for version, index := range concurrentDownIndexCleanups {
 		hooks[version] = cleanupInvalidConcurrentIndexHook(index)
 	}
-	hooks["596_channel_chat_active_session_index"] = refuseChannelChatSessionHistoryRollback
-	hooks["595_channel_chat_session_history"] = prepareChannelChatSessionHistoryRollback
+	hooks["775_channel_chat_active_session_index"] = refuseChannelChatSessionHistoryRollback
+	hooks["774_channel_chat_session_history"] = prepareChannelChatSessionHistoryRollback
 	// Source-context indexes are split into one-statement concurrent
 	// migrations. Register the guard on every step so a rollback from any
 	// partially applied version fails before dropping its first live index.
@@ -561,7 +560,7 @@ func refuseChannelChatRouteHistoryRollbackWith(ctx context.Context, query rowQue
 
 // prepareChannelChatSessionHistoryRollback removes an interrupted index build
 // before deciding whether the old one-binding-per-Chat schema can be restored.
-// Multiple bindings are valid under 595; silently deleting them or failing on a
+// Multiple bindings are valid under 774; silently deleting them or failing on a
 // generic unique violation would lose the route history this schema exists to
 // preserve.
 func prepareChannelChatSessionHistoryRollback(ctx context.Context, pool *pgxpool.Pool) error {
@@ -610,6 +609,11 @@ var upMigrationConditions = map[string]migrationCondition{
 	// else, rather than failing the run (and with it backend startup) on every
 	// database without the extension.
 	"446_issue_properties_bigm_index": whenOperatorClassAvailable(pgBigmOperatorClass),
+	// 779 is a data repair that must not run twice. A replay on an already
+	// renumbered database sees the legacy 600 marker plus the v1/v2 indexes and
+	// skips; an active review key with no usable v2 index fails closed instead
+	// of letting the backfill race a live task.
+	"779_review_task_dedupe_backfill": whenReviewDedupeBackfillAlreadyApplied,
 }
 
 // Migrations 454 and 455 restore the mutually exclusive comment search index
@@ -621,6 +625,9 @@ var downMigrationConditions = map[string]migrationCondition{
 	"454_drop_comment_content_bigm_index":   whenOperatorClassAvailable(pgBigmOperatorClass),
 	"455_drop_comment_content_trgm_index":   whenOperatorClassUnavailable(pgBigmOperatorClass),
 	"463_drop_issue_description_bigm_index": whenOperatorClassAvailable(pgBigmOperatorClass),
+	// 781's up direction repairs deferred review retries. There is no reverse
+	// repair, so down records the skip instead of running the file.
+	"781_review_task_deferred_retry_cleanup": skipMigration("forward-only: data repair is not reversed"),
 }
 
 func hooksForDirection(direction string) map[string]preMigrationHook {
@@ -664,6 +671,136 @@ func skipMigration(reason string) migrationCondition {
 	return func(context.Context, *pgxpool.Conn) (bool, string, error) {
 		return false, reason, nil
 	}
+}
+
+// migrationNeedsRun maps a direction and an existing ledger row to whether the
+// migration file should execute. Up runs only unrecorded versions; down runs
+// only recorded ones.
+func migrationNeedsRun(direction string, recorded bool) bool {
+	if direction == "up" {
+		return !recorded
+	}
+	return recorded
+}
+
+// reviewDedupeReplayState is the read-only state the 779 condition observes.
+type reviewDedupeReplayState struct {
+	Legacy600 bool
+	V1Usable  bool
+	V2Usable  bool
+	ReviewKey bool
+}
+
+// reviewDedupeBackfillPlan is the precedence-ordered decision for 779. A
+// usable v2 index is already the end state; an active review key without one
+// must fail closed; a legacy 600 marker plus the v1 index proves the backfill
+// already ran. Everything else applies.
+func reviewDedupeBackfillPlan(st reviewDedupeReplayState) (bool, string, error) {
+	if st.V2Usable {
+		return false, "v2 index already usable", nil
+	}
+	if st.ReviewKey {
+		return false, "", errors.New("review dedupe keys exist while the v2 index is not usable; reconcile active review keys before retrying")
+	}
+	if st.Legacy600 && st.V1Usable {
+		return false, "legacy 600 backfill and v1 index already applied", nil
+	}
+	return true, "", nil
+}
+
+// reviewDedupeIndexRequirement describes the exact unique partial index shape
+// 780/782 build. Names are schema-relative: migrations and conditions run with
+// the caller's search_path, and the predicate is compared against the
+// normalized pg_get_expr output.
+type reviewDedupeIndexRequirement struct {
+	IndexRegclass string
+	TableRegclass string
+	KeyColumn     string
+	Predicate     string
+}
+
+var reviewDedupeV1Index = reviewDedupeIndexRequirement{
+	IndexRegclass: "idx_agent_task_queue_review_dedupe_key",
+	TableRegclass: "agent_task_queue",
+	KeyColumn:     "dedupe_key",
+	Predicate:     "(dedupe_key IS NOT NULL) AND (status = ANY (ARRAY['queued'::text, 'dispatched'::text, 'running'::text, 'waiting_local_directory'::text]))",
+}
+
+var reviewDedupeV2Index = reviewDedupeIndexRequirement{
+	IndexRegclass: "idx_agent_task_queue_review_dedupe_key_v2",
+	TableRegclass: "agent_task_queue",
+	KeyColumn:     "dedupe_key",
+	Predicate:     "(dedupe_key IS NOT NULL) AND (status = ANY (ARRAY['queued'::text, 'deferred'::text, 'dispatched'::text, 'running'::text, 'waiting_local_directory'::text]))",
+}
+
+// reviewDedupeIndexUsable fails closed: the relation must be a valid, ready,
+// live, unique, single-column btree partial index on the expected table, with
+// the exact key column and predicate, in the current schema. A same-named
+// non-unique or drifted index is not usable.
+func reviewDedupeIndexUsable(ctx context.Context, conn *pgxpool.Conn, req reviewDedupeIndexRequirement) (bool, error) {
+	var usable bool
+	err := conn.QueryRow(ctx, `
+		SELECT COALESCE((
+			SELECT
+				idx.relkind = 'i'
+				AND i.indisvalid
+				AND i.indisready
+				AND i.indislive
+				AND i.indisunique
+				AND i.indrelid = to_regclass($2)
+				AND i.indnkeyatts = 1
+				AND i.indnatts = 1
+				AND pg_get_indexdef(i.indexrelid, 1, false) = $3
+				AND am.amname = 'btree'
+				AND i.indpred IS NOT NULL
+				AND regexp_replace(pg_get_expr(i.indpred, i.indrelid), '\s+', ' ', 'g') = $4
+				AND idx.relnamespace = current_schema()::regnamespace
+				AND tbl.relnamespace = current_schema()::regnamespace
+			FROM pg_class idx
+			JOIN pg_index i ON i.indexrelid = idx.oid
+			JOIN pg_class tbl ON tbl.oid = i.indrelid
+			JOIN pg_am am ON am.oid = idx.relam
+			WHERE idx.oid = to_regclass($1)
+		), false)
+	`, req.IndexRegclass, req.TableRegclass, req.KeyColumn, req.Predicate).Scan(&usable)
+	if err != nil {
+		return false, fmt.Errorf("inspect review dedupe index %s: %w", req.IndexRegclass, err)
+	}
+	return usable, nil
+}
+
+// whenReviewDedupeBackfillAlreadyApplied implements the 779 condition.
+func whenReviewDedupeBackfillAlreadyApplied(ctx context.Context, conn *pgxpool.Conn) (bool, string, error) {
+	var legacy600 bool
+	if err := conn.QueryRow(ctx,
+		`SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = '600_review_task_dedupe_backfill')`,
+	).Scan(&legacy600); err != nil {
+		return false, "", fmt.Errorf("inspect legacy 600 ledger row: %w", err)
+	}
+	v1Usable, err := reviewDedupeIndexUsable(ctx, conn, reviewDedupeV1Index)
+	if err != nil {
+		return false, "", err
+	}
+	v2Usable, err := reviewDedupeIndexUsable(ctx, conn, reviewDedupeV2Index)
+	if err != nil {
+		return false, "", err
+	}
+	var reviewKey bool
+	if err := conn.QueryRow(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM agent_task_queue
+			WHERE dedupe_key LIKE 'review:%'
+			  AND status IN ('queued', 'deferred', 'dispatched', 'running', 'waiting_local_directory')
+		)
+	`).Scan(&reviewKey); err != nil {
+		return false, "", fmt.Errorf("inspect active review keys: %w", err)
+	}
+	return reviewDedupeBackfillPlan(reviewDedupeReplayState{
+		Legacy600: legacy600,
+		V1Usable:  v1Usable,
+		V2Usable:  v2Usable,
+		ReviewKey: reviewKey,
+	})
 }
 
 func whenIndexUsable(requirement usableIndexRequirement) migrationCondition {
@@ -1123,16 +1260,13 @@ func runMigrations(ctx context.Context, pool *pgxpool.Pool, opts runOptions) err
 			return fmt.Errorf("check migration %q: %w", version, err)
 		}
 
-		if opts.Direction == "up" {
-			if exists {
+		if !migrationNeedsRun(opts.Direction, exists) {
+			if opts.Direction == "up" {
 				fmt.Printf("  skip  %s (already applied)\n", version)
-				continue
-			}
-		} else {
-			if !exists {
+			} else {
 				fmt.Printf("  skip  %s (not applied)\n", version)
-				continue
 			}
+			continue
 		}
 
 		sql, err := os.ReadFile(file)

@@ -273,7 +273,7 @@ func (q *Queries) FailWecomInstallSession(ctx context.Context, arg FailWecomInst
 }
 
 const getActiveWecomInstallationForAgent = `-- name: GetActiveWecomInstallationForAgent :one
-SELECT id, workspace_id, agent_id, channel_type, config, status, ws_lease_token, ws_lease_expires_at, installer_user_id, installed_at, created_at, updated_at FROM channel_installation
+SELECT id, workspace_id, agent_id, channel_type, config, status, ws_lease_token, ws_lease_expires_at, installer_user_id, installed_at, created_at, updated_at, purpose FROM channel_installation
 WHERE workspace_id = $1
   AND agent_id = $2
   AND channel_type = 'wecom'
@@ -305,6 +305,7 @@ func (q *Queries) GetActiveWecomInstallationForAgent(ctx context.Context, arg Ge
 		&i.InstalledAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Purpose,
 	)
 	return i, err
 }

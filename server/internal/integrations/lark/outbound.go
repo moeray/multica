@@ -185,7 +185,8 @@ type CredentialsResolver interface {
 // PatcherConfig tunes the outbound Patcher. Defaults via withDefaults;
 // tests typically override Renderer / Now / Logger.
 type PatcherConfig struct {
-	// AppURL is the deployment's web URL for verified outbound reference links.
+	// AppURL is the deployment's web URL for verified outbound reference links
+	// and inbox deep links (MULTICA_APP_URL, falling back to FRONTEND_ORIGIN).
 	AppURL string
 	// Renderer drives the error card template used on the EventTaskFailed
 	// path. The success path (EventChatDone) bypasses the renderer
@@ -193,10 +194,6 @@ type PatcherConfig struct {
 	Renderer Renderer
 	Now      func() time.Time
 	Logger   *slog.Logger
-	// AppURL is the user-facing Multica web app host (MULTICA_APP_URL,
-	// falling back to FRONTEND_ORIGIN). Inbox pushes use it to build the
-	// deep link; when empty the notification is sent without a link.
-	AppURL string
 }
 
 func (c PatcherConfig) withDefaults() PatcherConfig {
@@ -257,7 +254,7 @@ type Patcher struct {
 	mediaBudget time.Duration
 	spawn       func(func())
 	cfg         PatcherConfig
-	inboxWake       chan struct{}
+	inboxWake   chan struct{}
 }
 
 // NewPatcher constructs a Patcher bound to its dependencies. The
@@ -274,7 +271,7 @@ func NewPatcher(queries PatcherQueries, credentials CredentialsResolver, client 
 		mediaSlots:     make(chan struct{}, maxConcurrentAttachmentDeliveries),
 		mediaBudget:    attachmentBudget,
 		spawn:          func(f func()) { go f() },
-		inboxWake:   make(chan struct{}, 1),
+		inboxWake:      make(chan struct{}, 1),
 	}
 	// A type assertion rather than a fifth constructor argument: the
 	// media methods are an optional capability of the transport, and

@@ -50,6 +50,9 @@ const nextConfig: NextConfig = {
     // one for 30s lets a click (an Inbox notification, back to an issue just
     // read) render without a server round trip first (MUL-9538).
     staleTimes: { dynamic: 30 },
+    // Attachment downloads stream through the Next proxy. The default 30s
+    // proxy timeout is far too short for multi-gigabyte files.
+    proxyTimeout: 60 * 60 * 1000,
   },
   ...(allowedDevOrigins && allowedDevOrigins.length > 0
     ? { allowedDevOrigins }
@@ -61,11 +64,6 @@ const nextConfig: NextConfig = {
       { pathname: "/images/**", search: "" },
       { pathname: "/usecases/**", search: "" },
     ],
-  },
-  experimental: {
-    // Attachment downloads stream through the Next proxy. The default 30s
-    // proxy timeout is far too short for multi-gigabyte files.
-    proxyTimeout: 60 * 60 * 1000,
   },
   async rewrites() {
     return {

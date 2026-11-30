@@ -102,6 +102,7 @@ SELECT EXISTS (
     WHERE chat_session_id = $1
       AND role = 'user'
       AND message_kind != 'channel_command'
+      AND message_kind != 'autopilot_kickoff'
 ) AS has_public_user_message
 `
 
@@ -115,7 +116,9 @@ func (q *Queries) ChatSessionHasPublicUserMessage(ctx context.Context, chatSessi
 const chatSessionHasUserMessage = `-- name: ChatSessionHasUserMessage :one
 SELECT EXISTS (
     SELECT 1 FROM chat_message
-    WHERE chat_session_id = $1 AND role = 'user'
+    WHERE chat_session_id = $1
+      AND role = 'user'
+      AND message_kind != 'autopilot_kickoff'
 ) AS has_user_message
 `
 
@@ -202,6 +205,76 @@ func (q *Queries) ClearChatSessionSessionIfMatches(ctx context.Context, arg Clea
 	return err
 }
 
+const createAgentChatMessage = `-- name: CreateAgentChatMessage :one
+INSERT INTO chat_message (
+    chat_session_id, role, content, task_id, message_kind, actor_agent_id,
+    review_passed, dedupe_key, id
+)
+VALUES (
+    $1, $2, $3, $6, $4, $7,
+    $8, $5, COALESCE($9::uuid, gen_random_uuid())
+)
+ON CONFLICT (chat_session_id, dedupe_key) WHERE dedupe_key IS NOT NULL
+DO NOTHING
+RETURNING id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id, actor_agent_id, review_passed, dedupe_key, context_task_id
+`
+
+type CreateAgentChatMessageParams struct {
+	ChatSessionID pgtype.UUID `json:"chat_session_id"`
+	Role          string      `json:"role"`
+	Content       string      `json:"content"`
+	MessageKind   string      `json:"message_kind"`
+	DedupeKey     pgtype.Text `json:"dedupe_key"`
+	TaskID        pgtype.UUID `json:"task_id"`
+	ActorAgentID  pgtype.UUID `json:"actor_agent_id"`
+	ReviewPassed  pgtype.Bool `json:"review_passed"`
+	ID            pgtype.UUID `json:"id"`
+}
+
+// Idempotent insert for server-authored agent messages. The partial unique
+// index on (chat_session_id, dedupe_key) makes a retried producer return no
+// row here; callers then read the existing row with GetChatMessageByDedupeKey.
+func (q *Queries) CreateAgentChatMessage(ctx context.Context, arg CreateAgentChatMessageParams) (ChatMessage, error) {
+	row := q.db.QueryRow(ctx, createAgentChatMessage,
+		arg.ChatSessionID,
+		arg.Role,
+		arg.Content,
+		arg.MessageKind,
+		arg.DedupeKey,
+		arg.TaskID,
+		arg.ActorAgentID,
+		arg.ReviewPassed,
+		arg.ID,
+	)
+	var i ChatMessage
+	err := row.Scan(
+		&i.ID,
+		&i.ChatSessionID,
+		&i.Role,
+		&i.Content,
+		&i.TaskID,
+		&i.CreatedAt,
+		&i.FailureReason,
+		&i.ElapsedMs,
+		&i.MessageKind,
+		&i.ChannelMediaPendingUntil,
+		&i.ChannelIngested,
+		&i.QuickActions,
+		&i.ChannelContextRevision,
+		&i.ChannelOutboundType,
+		&i.ChannelOutboundInstallationID,
+		&i.ChannelOutboundChatID,
+		&i.ChannelOutboundMessageIds,
+		&i.ChannelTypingSettled,
+		&i.WakeupID,
+		&i.ActorAgentID,
+		&i.ReviewPassed,
+		&i.DedupeKey,
+		&i.ContextTaskID,
+	)
+	return i, err
+}
+
 const createChatDraftRestore = `-- name: CreateChatDraftRestore :one
 INSERT INTO chat_draft_restore (id, chat_session_id, task_id, content, attachment_ids)
 VALUES ($1, $2, $3, $4, $5)
@@ -244,7 +317,7 @@ const createChatMessage = `-- name: CreateChatMessage :one
 INSERT INTO chat_message (
     chat_session_id, role, content, task_id, failure_reason, elapsed_ms,
     message_kind, quick_actions, channel_media_pending_until, channel_ingested,
-    channel_context_revision, id, wakeup_id
+    channel_context_revision, actor_agent_id, review_passed, dedupe_key, id, wakeup_id
 )
 VALUES (
     $1, $2, $3, $4, $5, $6,
@@ -260,10 +333,13 @@ VALUES (
          ELSE now() + make_interval(secs => $9::float8) END,
     COALESCE($10::boolean, FALSE),
     $11,
-    COALESCE($12::uuid, gen_random_uuid()),
-    $13::uuid
+    $12,
+    $13,
+    $14,
+    COALESCE($15::uuid, gen_random_uuid()),
+    $16::uuid
 )
-RETURNING id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id
+RETURNING id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id, actor_agent_id, review_passed, dedupe_key, context_task_id
 `
 
 type CreateChatMessageParams struct {
@@ -278,6 +354,9 @@ type CreateChatMessageParams struct {
 	ChannelMediaPendingSecs pgtype.Float8 `json:"channel_media_pending_secs"`
 	ChannelIngested         pgtype.Bool   `json:"channel_ingested"`
 	ChannelContextRevision  pgtype.Int8   `json:"channel_context_revision"`
+	ActorAgentID            pgtype.UUID   `json:"actor_agent_id"`
+	ReviewPassed            pgtype.Bool   `json:"review_passed"`
+	DedupeKey               pgtype.Text   `json:"dedupe_key"`
 	ID                      pgtype.UUID   `json:"id"`
 	WakeupID                pgtype.UUID   `json:"wakeup_id"`
 }
@@ -298,6 +377,9 @@ func (q *Queries) CreateChatMessage(ctx context.Context, arg CreateChatMessagePa
 		arg.ChannelMediaPendingSecs,
 		arg.ChannelIngested,
 		arg.ChannelContextRevision,
+		arg.ActorAgentID,
+		arg.ReviewPassed,
+		arg.DedupeKey,
 		arg.ID,
 		arg.WakeupID,
 	)
@@ -322,6 +404,10 @@ func (q *Queries) CreateChatMessage(ctx context.Context, arg CreateChatMessagePa
 		&i.ChannelOutboundMessageIds,
 		&i.ChannelTypingSettled,
 		&i.WakeupID,
+		&i.ActorAgentID,
+		&i.ReviewPassed,
+		&i.DedupeKey,
+		&i.ContextTaskID,
 	)
 	return i, err
 }
@@ -406,7 +492,7 @@ SELECT
     COALESCE($15::uuid, gen_random_uuid()),
     $16::jsonb
 FROM enqueue_agent
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id, dedupe_key
 `
 
 type CreateChatTaskParams struct {
@@ -522,6 +608,7 @@ func (q *Queries) CreateChatTask(ctx context.Context, arg CreateChatTaskParams) 
 		&i.DocID,
 		&i.DocThreadID,
 		&i.DocCommentID,
+		&i.DedupeKey,
 	)
 	return i, err
 }
@@ -536,7 +623,7 @@ VALUES (
     $3::timestamptz + interval '1 microsecond',
     COALESCE($4::uuid, gen_random_uuid())
 )
-RETURNING id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id
+RETURNING id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id, actor_agent_id, review_passed, dedupe_key, context_task_id
 `
 
 type CreateMikaOnboardingOpeningParams struct {
@@ -586,6 +673,10 @@ func (q *Queries) CreateMikaOnboardingOpening(ctx context.Context, arg CreateMik
 		&i.ChannelOutboundMessageIds,
 		&i.ChannelTypingSettled,
 		&i.WakeupID,
+		&i.ActorAgentID,
+		&i.ReviewPassed,
+		&i.DedupeKey,
+		&i.ContextTaskID,
 	)
 	return i, err
 }
@@ -603,7 +694,7 @@ FROM (
 WHERE task.id = $1
   AND pending.max_until IS NOT NULL
   AND (task.fire_at IS NULL OR task.fire_at < pending.max_until)
-RETURNING task.id, task.agent_id, task.issue_id, task.status, task.priority, task.dispatched_at, task.started_at, task.completed_at, task.result, task.error, task.created_at, task.context, task.runtime_id, task.session_id, task.work_dir, task.trigger_comment_id, task.chat_session_id, task.autopilot_run_id, task.attempt, task.max_attempts, task.parent_task_id, task.failure_reason, task.trigger_summary, task.force_fresh_session, task.is_leader_task, task.wait_reason, task.initiator_user_id, task.handoff_note, task.prepare_lease_expires_at, task.squad_id, task.runtime_mcp_overlay, task.escalation_for_task_id, task.fire_at, task.originator_user_id, task.runtime_connected_apps, task.coalesced_comment_ids, task.delivered_comment_ids, task.chat_input_task_id, task.chat_finalize_deferred_at, task.originator_source, task.delegated_from_task_id, task.retry_of_task_id, task.rerun_of_task_id, task.rule_version_id, task.trigger_evidence_kind, task.trigger_evidence_ref_id, task.accountable_user_id, task.session_rollout_missing, task.retired_session_id, task.quick_actions_disabled, task.regenerate_quick_actions_for, task.branch_name, task.durable_work_dir, task.channel_context_revision, task.comment_thread_id, task.cancelled_by_type, task.cancelled_by_id, task.cancelled_by_name, task.issue_snapshot, task.workflow_step, task.usage_squad_id, task.doc_id, task.doc_thread_id, task.doc_comment_id
+RETURNING task.id, task.agent_id, task.issue_id, task.status, task.priority, task.dispatched_at, task.started_at, task.completed_at, task.result, task.error, task.created_at, task.context, task.runtime_id, task.session_id, task.work_dir, task.trigger_comment_id, task.chat_session_id, task.autopilot_run_id, task.attempt, task.max_attempts, task.parent_task_id, task.failure_reason, task.trigger_summary, task.force_fresh_session, task.is_leader_task, task.wait_reason, task.initiator_user_id, task.handoff_note, task.prepare_lease_expires_at, task.squad_id, task.runtime_mcp_overlay, task.escalation_for_task_id, task.fire_at, task.originator_user_id, task.runtime_connected_apps, task.coalesced_comment_ids, task.delivered_comment_ids, task.chat_input_task_id, task.chat_finalize_deferred_at, task.originator_source, task.delegated_from_task_id, task.retry_of_task_id, task.rerun_of_task_id, task.rule_version_id, task.trigger_evidence_kind, task.trigger_evidence_ref_id, task.accountable_user_id, task.session_rollout_missing, task.retired_session_id, task.quick_actions_disabled, task.regenerate_quick_actions_for, task.branch_name, task.durable_work_dir, task.channel_context_revision, task.comment_thread_id, task.cancelled_by_type, task.cancelled_by_id, task.cancelled_by_name, task.issue_snapshot, task.workflow_step, task.usage_squad_id, task.doc_id, task.doc_thread_id, task.doc_comment_id, task.dedupe_key
 `
 
 // Closes the enqueue-vs-append race: under READ COMMITTED a media message can
@@ -680,6 +771,7 @@ func (q *Queries) DeferChatTaskForSealedPendingMedia(ctx context.Context, taskID
 		&i.DocID,
 		&i.DocThreadID,
 		&i.DocCommentID,
+		&i.DedupeKey,
 	)
 	return i, err
 }
@@ -763,7 +855,8 @@ const deleteUserChatMessageByTask = `-- name: DeleteUserChatMessageByTask :one
 DELETE FROM chat_message AS message
 WHERE message.task_id = $1
   AND message.role = 'user'
-  AND message.message_kind <> 'onboarding_kickoff'
+  -- autopilot_kickoff is server-authored context, never the member's draft.
+  AND message.message_kind NOT IN ('onboarding_kickoff', 'autopilot_kickoff')
   -- A wakeup turn's input is the platform's, never a draft to restore.
   AND message.message_kind <> 'wakeup'
   -- Guidance already accepted into a run is conversation history, not the
@@ -772,7 +865,7 @@ WHERE message.task_id = $1
       SELECT 1 FROM chat_task_supplement s
       WHERE s.message_id = message.id AND s.status <> 'requeued'
   )
-RETURNING message.id, message.chat_session_id, message.role, message.content, message.task_id, message.created_at, message.failure_reason, message.elapsed_ms, message.message_kind, message.channel_media_pending_until, message.channel_ingested, message.quick_actions, message.channel_context_revision, message.channel_outbound_type, message.channel_outbound_installation_id, message.channel_outbound_chat_id, message.channel_outbound_message_ids, message.channel_typing_settled, message.wakeup_id
+RETURNING message.id, message.chat_session_id, message.role, message.content, message.task_id, message.created_at, message.failure_reason, message.elapsed_ms, message.message_kind, message.channel_media_pending_until, message.channel_ingested, message.quick_actions, message.channel_context_revision, message.channel_outbound_type, message.channel_outbound_installation_id, message.channel_outbound_chat_id, message.channel_outbound_message_ids, message.channel_typing_settled, message.wakeup_id, message.actor_agent_id, message.review_passed, message.dedupe_key, message.context_task_id
 `
 
 // Deletes the MEMBER-TYPED input of a cancelled/edited turn.
@@ -809,6 +902,10 @@ func (q *Queries) DeleteUserChatMessageByTask(ctx context.Context, taskID pgtype
 		&i.ChannelOutboundMessageIds,
 		&i.ChannelTypingSettled,
 		&i.WakeupID,
+		&i.ActorAgentID,
+		&i.ReviewPassed,
+		&i.DedupeKey,
+		&i.ContextTaskID,
 	)
 	return i, err
 }
@@ -851,7 +948,7 @@ func (q *Queries) GetChannelMediaPendingUntil(ctx context.Context, arg GetChanne
 }
 
 const getChatMessage = `-- name: GetChatMessage :one
-SELECT id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id FROM chat_message
+SELECT id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id, actor_agent_id, review_passed, dedupe_key, context_task_id FROM chat_message
 WHERE id = $1
 `
 
@@ -878,12 +975,57 @@ func (q *Queries) GetChatMessage(ctx context.Context, id pgtype.UUID) (ChatMessa
 		&i.ChannelOutboundMessageIds,
 		&i.ChannelTypingSettled,
 		&i.WakeupID,
+		&i.ActorAgentID,
+		&i.ReviewPassed,
+		&i.DedupeKey,
+		&i.ContextTaskID,
+	)
+	return i, err
+}
+
+const getChatMessageByDedupeKey = `-- name: GetChatMessageByDedupeKey :one
+SELECT id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id, actor_agent_id, review_passed, dedupe_key, context_task_id FROM chat_message
+WHERE chat_session_id = $1 AND dedupe_key = $2
+`
+
+type GetChatMessageByDedupeKeyParams struct {
+	ChatSessionID pgtype.UUID `json:"chat_session_id"`
+	DedupeKey     pgtype.Text `json:"dedupe_key"`
+}
+
+func (q *Queries) GetChatMessageByDedupeKey(ctx context.Context, arg GetChatMessageByDedupeKeyParams) (ChatMessage, error) {
+	row := q.db.QueryRow(ctx, getChatMessageByDedupeKey, arg.ChatSessionID, arg.DedupeKey)
+	var i ChatMessage
+	err := row.Scan(
+		&i.ID,
+		&i.ChatSessionID,
+		&i.Role,
+		&i.Content,
+		&i.TaskID,
+		&i.CreatedAt,
+		&i.FailureReason,
+		&i.ElapsedMs,
+		&i.MessageKind,
+		&i.ChannelMediaPendingUntil,
+		&i.ChannelIngested,
+		&i.QuickActions,
+		&i.ChannelContextRevision,
+		&i.ChannelOutboundType,
+		&i.ChannelOutboundInstallationID,
+		&i.ChannelOutboundChatID,
+		&i.ChannelOutboundMessageIds,
+		&i.ChannelTypingSettled,
+		&i.WakeupID,
+		&i.ActorAgentID,
+		&i.ReviewPassed,
+		&i.DedupeKey,
+		&i.ContextTaskID,
 	)
 	return i, err
 }
 
 const getChatMessageByTaskAssistant = `-- name: GetChatMessageByTaskAssistant :one
-SELECT id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id FROM chat_message
+SELECT id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id, actor_agent_id, review_passed, dedupe_key, context_task_id FROM chat_message
 WHERE task_id = $1 AND role = 'assistant'
 ORDER BY created_at DESC
 LIMIT 1
@@ -914,6 +1056,10 @@ func (q *Queries) GetChatMessageByTaskAssistant(ctx context.Context, taskID pgty
 		&i.ChannelOutboundMessageIds,
 		&i.ChannelTypingSettled,
 		&i.WakeupID,
+		&i.ActorAgentID,
+		&i.ReviewPassed,
+		&i.DedupeKey,
+		&i.ContextTaskID,
 	)
 	return i, err
 }
@@ -1125,7 +1271,7 @@ func (q *Queries) GetLastChatTaskSession(ctx context.Context, arg GetLastChatTas
 }
 
 const getLatestAssistantChatMessageForSession = `-- name: GetLatestAssistantChatMessageForSession :one
-SELECT id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id FROM chat_message
+SELECT id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id, actor_agent_id, review_passed, dedupe_key, context_task_id FROM chat_message
 WHERE chat_session_id = $1 AND role = 'assistant' AND task_id IS NOT NULL
 ORDER BY created_at DESC
 LIMIT 1
@@ -1158,6 +1304,10 @@ func (q *Queries) GetLatestAssistantChatMessageForSession(ctx context.Context, c
 		&i.ChannelOutboundMessageIds,
 		&i.ChannelTypingSettled,
 		&i.WakeupID,
+		&i.ActorAgentID,
+		&i.ReviewPassed,
+		&i.DedupeKey,
+		&i.ContextTaskID,
 	)
 	return i, err
 }
@@ -1248,6 +1398,7 @@ WHERE cs.id = $1
       SELECT 1 FROM chat_message AS public_message
       WHERE public_message.chat_session_id = cs.id
         AND public_message.message_kind != 'channel_command'
+        AND public_message.message_kind != 'autopilot_kickoff'
     )
   )
 `
@@ -1456,6 +1607,26 @@ func (q *Queries) HasPendingChatTurnForSession(ctx context.Context, chatSessionI
 	return has_pending, err
 }
 
+const inheritChatContextMessagesForRetryTask = `-- name: InheritChatContextMessagesForRetryTask :exec
+UPDATE chat_message
+SET context_task_id = $1
+WHERE context_task_id = $2
+`
+
+type InheritChatContextMessagesForRetryTaskParams struct {
+	ChildTaskID  pgtype.UUID `json:"child_task_id"`
+	ParentTaskID pgtype.UUID `json:"parent_task_id"`
+}
+
+// An auto-retry clone is the SAME turn retried, so it must read the same
+// injected rows its parent would have read. Moving the stamp (rather than
+// copying it) keeps the one-owner invariant: the failed attempt is dead, and a
+// row left pointing at it would be injected by nobody (MP-68).
+func (q *Queries) InheritChatContextMessagesForRetryTask(ctx context.Context, arg InheritChatContextMessagesForRetryTaskParams) error {
+	_, err := q.db.Exec(ctx, inheritChatContextMessagesForRetryTask, arg.ChildTaskID, arg.ParentTaskID)
+	return err
+}
+
 const initializeChatSessionMediaTitle = `-- name: InitializeChatSessionMediaTitle :one
 UPDATE chat_session AS session
 SET title = $1
@@ -1467,12 +1638,14 @@ WHERE session.id = $2
       AND message.chat_session_id = session.id
       AND message.role = 'user'
       AND message.message_kind != 'channel_command'
+      AND message.message_kind != 'autopilot_kickoff'
   )
   AND NOT EXISTS (
     SELECT 1 FROM chat_message AS other_message
     WHERE other_message.chat_session_id = session.id
       AND other_message.role = 'user'
       AND other_message.message_kind != 'channel_command'
+      AND other_message.message_kind != 'autopilot_kickoff'
       AND other_message.id != $3
   )
 RETURNING id, workspace_id, agent_id, creator_id, title, session_id, work_dir, status, created_at, updated_at, unread_since, runtime_id, last_read_at, is_agent_intro, pinned_at, project_id, explicitly_created_at
@@ -1519,6 +1692,7 @@ WHERE session.id = $2
     WHERE message.chat_session_id = session.id
       AND message.role = 'user'
       AND message.message_kind != 'channel_command'
+      AND message.message_kind != 'autopilot_kickoff'
   )
 RETURNING id, workspace_id, agent_id, creator_id, title, session_id, work_dir, status, created_at, updated_at, unread_since, runtime_id, last_read_at, is_agent_intro, pinned_at, project_id, explicitly_created_at
 `
@@ -1569,6 +1743,50 @@ func (q *Queries) LinkChatMessageToTask(ctx context.Context, arg LinkChatMessage
 	return err
 }
 
+const linkPendingAgentChatMessagesToTask = `-- name: LinkPendingAgentChatMessagesToTask :exec
+UPDATE chat_message AS message
+SET context_task_id = $1
+WHERE message.chat_session_id = $2
+  AND message.role = 'assistant'
+  AND message.task_id IS NULL
+  AND message.message_kind != 'onboarding_opening'
+  AND message.context_task_id IS NULL
+  AND message.created_at < (SELECT task.created_at FROM agent_task_queue AS task WHERE task.id = $1)
+`
+
+type LinkPendingAgentChatMessagesToTaskParams struct {
+	TaskID        pgtype.UUID `json:"task_id"`
+	ChatSessionID pgtype.UUID `json:"chat_session_id"`
+}
+
+// Owns the server-authored assistant rows of this session for exactly one turn:
+// the next turn created after they landed. task_id cannot answer this — a
+// mirror message (a review result written back into the chat) has no producing
+// turn, which is why it was invisible to the resuming session — so
+// context_task_id records "this turn must read me" separately (MP-68).
+//
+// The predicate is structural, not a message_kind whitelist: every assistant row
+// with no task is server-authored and belongs in the context of whatever turn
+// comes next, so a future mirror kind needs no change here. The one EXCLUSION is
+// onboarding_opening — the server-written first assistant row of a Mika
+// onboarding chat. It also has no producing turn, but it is the member's own
+// opening reply, already in the transcript they read and already quoted by the
+// kickoff that this turn adopts; injecting it would present Mika's introduction
+// to herself for a third time. Excluding a known non-mirror is not the same as
+// enumerating mirrors: anything new is still picked up by default.
+//
+// created_at < the task's creation is what makes the set deterministic and
+// bounded: a message that arrives while the turn is already queued or running
+// belongs to the turn AFTER it, never to this one. context_task_id IS NULL is
+// what prevents a replay — once stamped, the row is never selected again.
+//
+// Runs in the caller's transaction, next to LinkUnownedChannelChatMessagesToTask,
+// so a task row and its injected context commit together.
+func (q *Queries) LinkPendingAgentChatMessagesToTask(ctx context.Context, arg LinkPendingAgentChatMessagesToTaskParams) error {
+	_, err := q.db.Exec(ctx, linkPendingAgentChatMessagesToTask, arg.TaskID, arg.ChatSessionID)
+	return err
+}
+
 const linkUnownedChannelChatMessagesToTask = `-- name: LinkUnownedChannelChatMessagesToTask :exec
 UPDATE chat_message AS message
 SET task_id = $1
@@ -1595,6 +1813,7 @@ WHERE message.chat_session_id = $2
         ON prior_batch.id = COALESCE(prior_turn.chat_input_task_id, prior_turn.id)
       WHERE prior.chat_session_id = $2
         AND prior.role != 'user'
+        AND prior.task_id IS NOT NULL
         AND (prior.created_at, prior.id) > (message.created_at, message.id)
         AND (prior_batch.id IS NULL OR prior_batch.created_at > message.created_at)
   )
@@ -1625,9 +1844,18 @@ type LinkUnownedChannelChatMessagesToTaskParams struct {
 // The reply's turn is compared through COALESCE(chat_input_task_id, id): an
 // auto-retry clone gets a fresh id while inheriting the root's batch, and it is
 // the ROOT's creation time that says which messages that batch could contain.
-// A non-user row with no task (or whose task row is gone) still counts as a
-// boundary — unattributable output is treated as possibly answering, so the
-// pre-ownership rows of a legacy session are never swept into a new batch.
+//
+// A non-user row with NO producing turn (task_id IS NULL) is not an answer and
+// is therefore not a boundary (MP-69). This is the same structural split MP-68
+// uses to decide which rows the next turn must READ: a mirror — a review result
+// written back into the transcript — was authored by the server, answers no
+// batch, and is stamped for the upcoming turn instead. Counting it as a
+// boundary let one land between the user message and the debounce flush and hide
+// that message from the very turn about to read the mirror, which then sealed
+// zero rows and was cancelled for having an empty input batch (GH #6591). Only
+// a row that has a task_id can have answered something; output whose task row is
+// GONE (task_id set, row missing) still counts as a boundary, because
+// unattributable output is treated as possibly answering.
 func (q *Queries) LinkUnownedChannelChatMessagesToTask(ctx context.Context, arg LinkUnownedChannelChatMessagesToTaskParams) error {
 	_, err := q.db.Exec(ctx, linkUnownedChannelChatMessagesToTask, arg.TaskID, arg.ChatSessionID)
 	return err
@@ -1759,7 +1987,7 @@ LEFT JOIN LATERAL (
   SELECT content, role, created_at, failure_reason, message_kind
     FROM chat_message m
    WHERE m.chat_session_id = cs.id
-     AND m.message_kind != 'channel_command'
+     AND m.message_kind NOT IN ('channel_command', 'autopilot_kickoff')
    ORDER BY m.created_at DESC
    LIMIT 1
 ) lm ON true
@@ -1854,6 +2082,39 @@ func (q *Queries) ListAllChatSessionsByCreator(ctx context.Context, arg ListAllC
 	return items, nil
 }
 
+const listChannelIngestedChatSessions = `-- name: ListChannelIngestedChatSessions :many
+SELECT DISTINCT chat_session_id
+FROM chat_message
+WHERE chat_session_id = ANY($1::uuid[])
+  AND channel_ingested
+`
+
+// Batch projection of durable channel provenance, used to classify Chats whose
+// binding row no longer exists. channel_ingested is stamped inside the channel
+// append transaction and never mutated, so it survives archiving and the
+// binding deletion the pre-MP-70 archive path performed. Without it a Chat whose
+// binding row was deleted becomes indistinguishable from a first-party Chat and
+// loses every affordance that could bring its channel route back.
+func (q *Queries) ListChannelIngestedChatSessions(ctx context.Context, chatSessionIds []pgtype.UUID) ([]pgtype.UUID, error) {
+	rows, err := q.db.Query(ctx, listChannelIngestedChatSessions, chatSessionIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.UUID{}
+	for rows.Next() {
+		var chat_session_id pgtype.UUID
+		if err := rows.Scan(&chat_session_id); err != nil {
+			return nil, err
+		}
+		items = append(items, chat_session_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listChannelOutboundMessageIDsForContext = `-- name: ListChannelOutboundMessageIDsForContext :many
 SELECT external.message_id::text
 FROM chat_message AS message
@@ -1911,6 +2172,65 @@ func (q *Queries) ListChannelOutboundMessageIDsForContext(ctx context.Context, a
 	return items, nil
 }
 
+const listChatContextMessagesForTask = `-- name: ListChatContextMessagesForTask :many
+SELECT id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id, actor_agent_id, review_passed, dedupe_key, context_task_id FROM chat_message
+WHERE chat_session_id = $1
+  AND context_task_id = $2
+ORDER BY created_at, id
+`
+
+type ListChatContextMessagesForTaskParams struct {
+	ChatSessionID pgtype.UUID `json:"chat_session_id"`
+	ContextTaskID pgtype.UUID `json:"context_task_id"`
+}
+
+// The mirrored rows this turn must read, in transcript order. Keyed by the
+// (chat_session_id, context_task_id) index; the session id is redundant to the
+// answer but turns the lookup into an index probe instead of a scan.
+func (q *Queries) ListChatContextMessagesForTask(ctx context.Context, arg ListChatContextMessagesForTaskParams) ([]ChatMessage, error) {
+	rows, err := q.db.Query(ctx, listChatContextMessagesForTask, arg.ChatSessionID, arg.ContextTaskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ChatMessage{}
+	for rows.Next() {
+		var i ChatMessage
+		if err := rows.Scan(
+			&i.ID,
+			&i.ChatSessionID,
+			&i.Role,
+			&i.Content,
+			&i.TaskID,
+			&i.CreatedAt,
+			&i.FailureReason,
+			&i.ElapsedMs,
+			&i.MessageKind,
+			&i.ChannelMediaPendingUntil,
+			&i.ChannelIngested,
+			&i.QuickActions,
+			&i.ChannelContextRevision,
+			&i.ChannelOutboundType,
+			&i.ChannelOutboundInstallationID,
+			&i.ChannelOutboundChatID,
+			&i.ChannelOutboundMessageIds,
+			&i.ChannelTypingSettled,
+			&i.WakeupID,
+			&i.ActorAgentID,
+			&i.ReviewPassed,
+			&i.DedupeKey,
+			&i.ContextTaskID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listChatDraftRestoresBySession = `-- name: ListChatDraftRestoresBySession :many
 SELECT id, chat_session_id, task_id, content, attachment_ids, created_at FROM chat_draft_restore
 WHERE chat_session_id = $1
@@ -1945,7 +2265,7 @@ func (q *Queries) ListChatDraftRestoresBySession(ctx context.Context, chatSessio
 }
 
 const listChatInputMessages = `-- name: ListChatInputMessages :many
-SELECT id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id FROM chat_message
+SELECT id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id, actor_agent_id, review_passed, dedupe_key, context_task_id FROM chat_message
 WHERE task_id = $1 AND role = 'user'
 ORDER BY created_at ASC, id ASC
 `
@@ -1986,6 +2306,10 @@ func (q *Queries) ListChatInputMessages(ctx context.Context, taskID pgtype.UUID)
 			&i.ChannelOutboundMessageIds,
 			&i.ChannelTypingSettled,
 			&i.WakeupID,
+			&i.ActorAgentID,
+			&i.ReviewPassed,
+			&i.DedupeKey,
+			&i.ContextTaskID,
 		); err != nil {
 			return nil, err
 		}
@@ -1998,9 +2322,10 @@ func (q *Queries) ListChatInputMessages(ctx context.Context, taskID pgtype.UUID)
 }
 
 const listChatMessages = `-- name: ListChatMessages :many
-SELECT message.id, message.chat_session_id, message.role, message.content, message.task_id, message.created_at, message.failure_reason, message.elapsed_ms, message.message_kind, message.channel_media_pending_until, message.channel_ingested, message.quick_actions, message.channel_context_revision, message.channel_outbound_type, message.channel_outbound_installation_id, message.channel_outbound_chat_id, message.channel_outbound_message_ids, message.channel_typing_settled, message.wakeup_id FROM chat_message AS message
+SELECT message.id, message.chat_session_id, message.role, message.content, message.task_id, message.created_at, message.failure_reason, message.elapsed_ms, message.message_kind, message.channel_media_pending_until, message.channel_ingested, message.quick_actions, message.channel_context_revision, message.channel_outbound_type, message.channel_outbound_installation_id, message.channel_outbound_chat_id, message.channel_outbound_message_ids, message.channel_typing_settled, message.wakeup_id, message.actor_agent_id, message.review_passed, message.dedupe_key, message.context_task_id FROM chat_message AS message
 WHERE message.chat_session_id = $1
   AND message.message_kind != 'channel_command'
+  AND message.message_kind != 'autopilot_kickoff'
   AND NOT (
     message.role = 'user'
     AND EXISTS (
@@ -2072,6 +2397,10 @@ func (q *Queries) ListChatMessages(ctx context.Context, chatSessionID pgtype.UUI
 			&i.ChannelOutboundMessageIds,
 			&i.ChannelTypingSettled,
 			&i.WakeupID,
+			&i.ActorAgentID,
+			&i.ReviewPassed,
+			&i.DedupeKey,
+			&i.ContextTaskID,
 		); err != nil {
 			return nil, err
 		}
@@ -2084,7 +2413,7 @@ func (q *Queries) ListChatMessages(ctx context.Context, chatSessionID pgtype.UUI
 }
 
 const listChatMessagesForLegacyTask = `-- name: ListChatMessagesForLegacyTask :many
-SELECT message.id, message.chat_session_id, message.role, message.content, message.task_id, message.created_at, message.failure_reason, message.elapsed_ms, message.message_kind, message.channel_media_pending_until, message.channel_ingested, message.quick_actions, message.channel_context_revision, message.channel_outbound_type, message.channel_outbound_installation_id, message.channel_outbound_chat_id, message.channel_outbound_message_ids, message.channel_typing_settled, message.wakeup_id FROM chat_message AS message
+SELECT message.id, message.chat_session_id, message.role, message.content, message.task_id, message.created_at, message.failure_reason, message.elapsed_ms, message.message_kind, message.channel_media_pending_until, message.channel_ingested, message.quick_actions, message.channel_context_revision, message.channel_outbound_type, message.channel_outbound_installation_id, message.channel_outbound_chat_id, message.channel_outbound_message_ids, message.channel_typing_settled, message.wakeup_id, message.actor_agent_id, message.review_passed, message.dedupe_key, message.context_task_id FROM chat_message AS message
 WHERE message.chat_session_id = $1
   AND NOT (
     message.role = 'user'
@@ -2147,6 +2476,10 @@ func (q *Queries) ListChatMessagesForLegacyTask(ctx context.Context, chatSession
 			&i.ChannelOutboundMessageIds,
 			&i.ChannelTypingSettled,
 			&i.WakeupID,
+			&i.ActorAgentID,
+			&i.ReviewPassed,
+			&i.DedupeKey,
+			&i.ContextTaskID,
 		); err != nil {
 			return nil, err
 		}
@@ -2159,9 +2492,10 @@ func (q *Queries) ListChatMessagesForLegacyTask(ctx context.Context, chatSession
 }
 
 const listChatMessagesPage = `-- name: ListChatMessagesPage :many
-SELECT message.id, message.chat_session_id, message.role, message.content, message.task_id, message.created_at, message.failure_reason, message.elapsed_ms, message.message_kind, message.channel_media_pending_until, message.channel_ingested, message.quick_actions, message.channel_context_revision, message.channel_outbound_type, message.channel_outbound_installation_id, message.channel_outbound_chat_id, message.channel_outbound_message_ids, message.channel_typing_settled, message.wakeup_id FROM chat_message AS message
+SELECT message.id, message.chat_session_id, message.role, message.content, message.task_id, message.created_at, message.failure_reason, message.elapsed_ms, message.message_kind, message.channel_media_pending_until, message.channel_ingested, message.quick_actions, message.channel_context_revision, message.channel_outbound_type, message.channel_outbound_installation_id, message.channel_outbound_chat_id, message.channel_outbound_message_ids, message.channel_typing_settled, message.wakeup_id, message.actor_agent_id, message.review_passed, message.dedupe_key, message.context_task_id FROM chat_message AS message
 WHERE message.chat_session_id = $1
   AND message.message_kind != 'channel_command'
+  AND message.message_kind != 'autopilot_kickoff'
   AND NOT (
     message.role = 'user'
     AND EXISTS (
@@ -2238,6 +2572,10 @@ func (q *Queries) ListChatMessagesPage(ctx context.Context, arg ListChatMessages
 			&i.ChannelOutboundMessageIds,
 			&i.ChannelTypingSettled,
 			&i.WakeupID,
+			&i.ActorAgentID,
+			&i.ReviewPassed,
+			&i.DedupeKey,
+			&i.ContextTaskID,
 		); err != nil {
 			return nil, err
 		}
@@ -2250,7 +2588,7 @@ func (q *Queries) ListChatMessagesPage(ctx context.Context, arg ListChatMessages
 }
 
 const listChatMessagesPageForChannelContext = `-- name: ListChatMessagesPageForChannelContext :many
-SELECT message.id, message.chat_session_id, message.role, message.content, message.task_id, message.created_at, message.failure_reason, message.elapsed_ms, message.message_kind, message.channel_media_pending_until, message.channel_ingested, message.quick_actions, message.channel_context_revision, message.channel_outbound_type, message.channel_outbound_installation_id, message.channel_outbound_chat_id, message.channel_outbound_message_ids, message.channel_typing_settled, message.wakeup_id
+SELECT message.id, message.chat_session_id, message.role, message.content, message.task_id, message.created_at, message.failure_reason, message.elapsed_ms, message.message_kind, message.channel_media_pending_until, message.channel_ingested, message.quick_actions, message.channel_context_revision, message.channel_outbound_type, message.channel_outbound_installation_id, message.channel_outbound_chat_id, message.channel_outbound_message_ids, message.channel_typing_settled, message.wakeup_id, message.actor_agent_id, message.review_passed, message.dedupe_key, message.context_task_id
 FROM chat_message AS message
 LEFT JOIN agent_task_queue AS owner ON owner.id = message.task_id
 WHERE message.chat_session_id = $1
@@ -2327,6 +2665,10 @@ func (q *Queries) ListChatMessagesPageForChannelContext(ctx context.Context, arg
 			&i.ChannelOutboundMessageIds,
 			&i.ChannelTypingSettled,
 			&i.WakeupID,
+			&i.ActorAgentID,
+			&i.ReviewPassed,
+			&i.DedupeKey,
+			&i.ContextTaskID,
 		); err != nil {
 			return nil, err
 		}
@@ -2386,7 +2728,7 @@ LEFT JOIN LATERAL (
   SELECT content, role, created_at, failure_reason, message_kind
     FROM chat_message m
    WHERE m.chat_session_id = cs.id
-     AND m.message_kind != 'channel_command'
+     AND m.message_kind NOT IN ('channel_command', 'autopilot_kickoff')
    ORDER BY m.created_at DESC
    LIMIT 1
 ) lm ON true
@@ -2559,6 +2901,7 @@ LEFT JOIN LATERAL (
     FROM chat_message AS input
     WHERE input.task_id = COALESCE(task.chat_input_task_id, task.id)
       AND input.role = 'user'
+      AND input.message_kind <> 'autopilot_kickoff'
     ORDER BY input.created_at ASC, input.id ASC
     LIMIT 1
 ) AS message ON TRUE
@@ -3074,7 +3417,7 @@ WHERE task.chat_session_id = $1
         AND message.role = 'user'
         AND message.channel_media_pending_until > now()
   )
-RETURNING task.id, task.agent_id, task.issue_id, task.status, task.priority, task.dispatched_at, task.started_at, task.completed_at, task.result, task.error, task.created_at, task.context, task.runtime_id, task.session_id, task.work_dir, task.trigger_comment_id, task.chat_session_id, task.autopilot_run_id, task.attempt, task.max_attempts, task.parent_task_id, task.failure_reason, task.trigger_summary, task.force_fresh_session, task.is_leader_task, task.wait_reason, task.initiator_user_id, task.handoff_note, task.prepare_lease_expires_at, task.squad_id, task.runtime_mcp_overlay, task.escalation_for_task_id, task.fire_at, task.originator_user_id, task.runtime_connected_apps, task.coalesced_comment_ids, task.delivered_comment_ids, task.chat_input_task_id, task.chat_finalize_deferred_at, task.originator_source, task.delegated_from_task_id, task.retry_of_task_id, task.rerun_of_task_id, task.rule_version_id, task.trigger_evidence_kind, task.trigger_evidence_ref_id, task.accountable_user_id, task.session_rollout_missing, task.retired_session_id, task.quick_actions_disabled, task.regenerate_quick_actions_for, task.branch_name, task.durable_work_dir, task.channel_context_revision, task.comment_thread_id, task.cancelled_by_type, task.cancelled_by_id, task.cancelled_by_name, task.issue_snapshot, task.workflow_step, task.usage_squad_id, task.doc_id, task.doc_thread_id, task.doc_comment_id
+RETURNING task.id, task.agent_id, task.issue_id, task.status, task.priority, task.dispatched_at, task.started_at, task.completed_at, task.result, task.error, task.created_at, task.context, task.runtime_id, task.session_id, task.work_dir, task.trigger_comment_id, task.chat_session_id, task.autopilot_run_id, task.attempt, task.max_attempts, task.parent_task_id, task.failure_reason, task.trigger_summary, task.force_fresh_session, task.is_leader_task, task.wait_reason, task.initiator_user_id, task.handoff_note, task.prepare_lease_expires_at, task.squad_id, task.runtime_mcp_overlay, task.escalation_for_task_id, task.fire_at, task.originator_user_id, task.runtime_connected_apps, task.coalesced_comment_ids, task.delivered_comment_ids, task.chat_input_task_id, task.chat_finalize_deferred_at, task.originator_source, task.delegated_from_task_id, task.retry_of_task_id, task.rerun_of_task_id, task.rule_version_id, task.trigger_evidence_kind, task.trigger_evidence_ref_id, task.accountable_user_id, task.session_rollout_missing, task.retired_session_id, task.quick_actions_disabled, task.regenerate_quick_actions_for, task.branch_name, task.durable_work_dir, task.channel_context_revision, task.comment_thread_id, task.cancelled_by_type, task.cancelled_by_id, task.cancelled_by_name, task.issue_snapshot, task.workflow_step, task.usage_squad_id, task.doc_id, task.doc_thread_id, task.doc_comment_id, task.dedupe_key
 `
 
 // Media completion may race with the 3s run batcher. Promote every original
@@ -3157,6 +3500,7 @@ func (q *Queries) PromoteChannelChatTasksIfMediaReady(ctx context.Context, chatS
 			&i.DocID,
 			&i.DocThreadID,
 			&i.DocCommentID,
+			&i.DedupeKey,
 		); err != nil {
 			return nil, err
 		}
@@ -3220,7 +3564,7 @@ WITH latest_visible AS (
       -- moving it to dispatch time reverses that, and because the batch's two
       -- rows would then share one timestamp, their order falls to random UUIDs
       -- (MUL-5827).
-      AND claimed_input.message_kind <> 'onboarding_kickoff'
+      AND claimed_input.message_kind NOT IN ('onboarding_kickoff', 'autopilot_kickoff')
 )
 UPDATE chat_message AS claimed_input
 SET created_at = GREATEST(
@@ -3275,7 +3619,7 @@ WHERE queued_input.chat_session_id = $1
   -- Same exclusion, same reason as ReanchorClaimedDirectChatInput: the hidden
   -- kickoff has no visible position to fix, and moving it would put the
   -- product's context after the member's message inside one input batch.
-  AND queued_input.message_kind <> 'onboarding_kickoff'
+  AND queued_input.message_kind NOT IN ('onboarding_kickoff', 'autopilot_kickoff')
   AND queued_input.created_at <= $2::timestamptz
   AND EXISTS (
     SELECT 1
@@ -3382,6 +3726,7 @@ WHERE session.id = $2
     WHERE message.chat_session_id = session.id
       AND message.role = 'user'
       AND message.message_kind != 'channel_command'
+      AND message.message_kind != 'autopilot_kickoff'
   )
 RETURNING id, workspace_id, agent_id, creator_id, title, session_id, work_dir, status, created_at, updated_at, unread_since, runtime_id, last_read_at, is_agent_intro, pinned_at, project_id, explicitly_created_at
 `
@@ -3466,7 +3811,7 @@ WHERE id = (
     ORDER BY inner_msg.created_at DESC
     LIMIT 1
 )
-RETURNING id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id
+RETURNING id, chat_session_id, role, content, task_id, created_at, failure_reason, elapsed_ms, message_kind, channel_media_pending_until, channel_ingested, quick_actions, channel_context_revision, channel_outbound_type, channel_outbound_installation_id, channel_outbound_chat_id, channel_outbound_message_ids, channel_typing_settled, wakeup_id, actor_agent_id, review_passed, dedupe_key, context_task_id
 `
 
 type SetChatMessageQuickActionsByTaskParams struct {
@@ -3497,6 +3842,10 @@ func (q *Queries) SetChatMessageQuickActionsByTask(ctx context.Context, arg SetC
 		&i.ChannelOutboundMessageIds,
 		&i.ChannelTypingSettled,
 		&i.WakeupID,
+		&i.ActorAgentID,
+		&i.ReviewPassed,
+		&i.DedupeKey,
+		&i.ContextTaskID,
 	)
 	return i, err
 }
@@ -3589,7 +3938,7 @@ const setChatTaskInputOwnerSelf = `-- name: SetChatTaskInputOwnerSelf :one
 UPDATE agent_task_queue
 SET chat_input_task_id = id
 WHERE id = $1
-RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id
+RETURNING id, agent_id, issue_id, status, priority, dispatched_at, started_at, completed_at, result, error, created_at, context, runtime_id, session_id, work_dir, trigger_comment_id, chat_session_id, autopilot_run_id, attempt, max_attempts, parent_task_id, failure_reason, trigger_summary, force_fresh_session, is_leader_task, wait_reason, initiator_user_id, handoff_note, prepare_lease_expires_at, squad_id, runtime_mcp_overlay, escalation_for_task_id, fire_at, originator_user_id, runtime_connected_apps, coalesced_comment_ids, delivered_comment_ids, chat_input_task_id, chat_finalize_deferred_at, originator_source, delegated_from_task_id, retry_of_task_id, rerun_of_task_id, rule_version_id, trigger_evidence_kind, trigger_evidence_ref_id, accountable_user_id, session_rollout_missing, retired_session_id, quick_actions_disabled, regenerate_quick_actions_for, branch_name, durable_work_dir, channel_context_revision, comment_thread_id, cancelled_by_type, cancelled_by_id, cancelled_by_name, issue_snapshot, workflow_step, usage_squad_id, doc_id, doc_thread_id, doc_comment_id, dedupe_key
 `
 
 // Stamps a freshly-created direct-chat task as the owner of its own input batch
@@ -3667,6 +4016,7 @@ func (q *Queries) SetChatTaskInputOwnerSelf(ctx context.Context, id pgtype.UUID)
 		&i.DocID,
 		&i.DocThreadID,
 		&i.DocCommentID,
+		&i.DedupeKey,
 	)
 	return i, err
 }

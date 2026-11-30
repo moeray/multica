@@ -47,8 +47,8 @@ func TestAgentMessageChatMessageMigration(t *testing.T) {
 		t.Fatalf("create pre-migration chat_message: %v", err)
 	}
 
-	applyMigrationFile(t, ctx, conn.Conn(), "597_chat_message_agent_message.up.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "598_chat_message_dedupe_key_index.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "776_chat_message_agent_message.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "777_chat_message_dedupe_key_index.up.sql")
 	if _, err := conn.Exec(ctx, `
 		INSERT INTO chat_message (chat_session_id, content, dedupe_key)
 		VALUES ('00000000-0000-0000-0000-000000000001', 'first', 'review:1')
@@ -70,8 +70,8 @@ func TestAgentMessageChatMessageMigration(t *testing.T) {
 		t.Fatalf("insert NULL dedupe keys: %v", err)
 	}
 
-	applyMigrationFile(t, ctx, conn.Conn(), "598_chat_message_dedupe_key_index.down.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "597_chat_message_agent_message.down.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "777_chat_message_dedupe_key_index.down.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "776_chat_message_agent_message.down.sql")
 	var columns int
 	if err := conn.QueryRow(ctx, `
 		SELECT count(*) FROM information_schema.columns

@@ -68,7 +68,7 @@ func TestReviewTaskDedupeMigration(t *testing.T) {
 		t.Fatalf("create pre-migration tables: %v", err)
 	}
 
-	applyMigrationFile(t, ctx, conn.Conn(), "599_review_task_dedupe_schema.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "778_review_task_dedupe_schema.up.sql")
 	const issueID = "11111111-1111-1111-1111-111111111111"
 	const agentID = "22222222-2222-2222-2222-222222222222"
 	if _, err := conn.Exec(ctx, `INSERT INTO issue (id, status) VALUES ($1, 'todo')`, issueID); err != nil {
@@ -109,7 +109,7 @@ func TestReviewTaskDedupeMigration(t *testing.T) {
 		t.Fatalf("seed duplicate review tasks: %v", err)
 	}
 
-	applyMigrationFile(t, ctx, conn.Conn(), "600_review_task_dedupe_backfill.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "779_review_task_dedupe_backfill.up.sql")
 	const expectedKey = "review:" + issueID + ":" + agentID + ":2"
 	var keyed, cancelled, marked int
 	if err := conn.QueryRow(ctx, `SELECT count(*) FROM agent_task_queue WHERE dedupe_key = $1`, expectedKey).Scan(&keyed); err != nil {
@@ -132,7 +132,7 @@ func TestReviewTaskDedupeMigration(t *testing.T) {
 		t.Fatalf("backfill keyed=%d cancelled=%d marked=%d, want 1/1/1", keyed, cancelled, marked)
 	}
 
-	applyMigrationFile(t, ctx, conn.Conn(), "601_agent_task_review_dedupe_key_index.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "780_agent_task_review_dedupe_key_index.up.sql")
 	var keyedTaskID string
 	if err := conn.QueryRow(ctx, `SELECT id::text FROM agent_task_queue WHERE dedupe_key = $1`, expectedKey).Scan(&keyedTaskID); err != nil {
 		t.Fatalf("load keyed review task: %v", err)
@@ -155,7 +155,7 @@ func TestReviewTaskDedupeMigration(t *testing.T) {
 	`, agentID, issueID, expectedKey).Scan(&queuedTaskID); err != nil {
 		t.Fatalf("seed dirty deferred/queued pair: %v", err)
 	}
-	applyMigrationFile(t, ctx, conn.Conn(), "602_review_task_deferred_retry_cleanup.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "781_review_task_deferred_retry_cleanup.up.sql")
 	var live, cancelledDuplicates int
 	if err := conn.QueryRow(ctx, `
 		SELECT count(*) FROM agent_task_queue
@@ -174,8 +174,8 @@ func TestReviewTaskDedupeMigration(t *testing.T) {
 		t.Fatalf("cleanup live=%d retired=%d, want 1/1", live, cancelledDuplicates)
 	}
 
-	applyMigrationFile(t, ctx, conn.Conn(), "603_agent_task_review_dedupe_key_index_v2.up.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "604_drop_agent_task_review_dedupe_key_v1.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "782_agent_task_review_dedupe_key_index_v2.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "783_drop_agent_task_review_dedupe_key_v1.up.sql")
 	var indexes int
 	if err := conn.QueryRow(ctx, `
 		SELECT count(*) FROM pg_indexes
@@ -227,11 +227,11 @@ func TestReviewTaskDedupeMigration(t *testing.T) {
 		t.Fatalf("reuse key after terminal: %v", err)
 	}
 
-	applyMigrationFile(t, ctx, conn.Conn(), "604_drop_agent_task_review_dedupe_key_v1.down.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "603_agent_task_review_dedupe_key_index_v2.down.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "601_agent_task_review_dedupe_key_index.down.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "600_review_task_dedupe_backfill.down.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "599_review_task_dedupe_schema.down.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "783_drop_agent_task_review_dedupe_key_v1.down.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "782_agent_task_review_dedupe_key_index_v2.down.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "780_agent_task_review_dedupe_key_index.down.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "779_review_task_dedupe_backfill.down.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "778_review_task_dedupe_schema.down.sql")
 	var columns int
 	if err := conn.QueryRow(ctx, `
 		SELECT count(*) FROM information_schema.columns
@@ -245,8 +245,8 @@ func TestReviewTaskDedupeMigration(t *testing.T) {
 }
 
 // TestReviewTaskDedupeMigrationBackfillsPre599DeferredRetry starts from the
-// pre-599 schema shape: a runtime_offline retry is already deferred and has no
-// key. 600 skips it, so 602 must assign the current round key before the v2
+// pre-778 schema shape: a runtime_offline retry is already deferred and has no
+// key. 779 skips it, so 781 must assign the current round key before the v2
 // index is built, and RequestReview's lookup predicate must find it.
 func TestReviewTaskDedupeMigrationBackfillsPre599DeferredRetry(t *testing.T) {
 	dbURL := os.Getenv("DATABASE_URL")
@@ -321,12 +321,12 @@ func TestReviewTaskDedupeMigrationBackfillsPre599DeferredRetry(t *testing.T) {
 		t.Fatalf("insert pre-599 deferred retry: %v", err)
 	}
 
-	applyMigrationFile(t, ctx, conn.Conn(), "599_review_task_dedupe_schema.up.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "600_review_task_dedupe_backfill.up.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "601_agent_task_review_dedupe_key_index.up.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "602_review_task_deferred_retry_cleanup.up.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "603_agent_task_review_dedupe_key_index_v2.up.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "604_drop_agent_task_review_dedupe_key_v1.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "778_review_task_dedupe_schema.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "779_review_task_dedupe_backfill.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "780_agent_task_review_dedupe_key_index.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "781_review_task_deferred_retry_cleanup.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "782_agent_task_review_dedupe_key_index_v2.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "783_drop_agent_task_review_dedupe_key_v1.up.sql")
 
 	expectedKey := "review:" + issueID + ":" + reviewerID + ":0"
 	var key, status string

@@ -159,7 +159,7 @@ export function AgentWorkSections({
       );
   }, [snapshot, agent.id]);
 
-  // Most recent terminal tasks. Includes cancelled — users searching
+  // Most recent terminal tasks. Includes cancelled 鈥?users searching
   // "what just happened" want to see cancellations alongside completions
   // and failures. Chat sessions filtered out for the same reason as above.
   const recentTasksAll = useMemo(() => {
@@ -246,7 +246,7 @@ export function AgentPerformanceSummary({ agent }: { agent: Agent }) {
           label={t(($) => $.tab_body.activity.success_label)}
         />
         <Metric
-          value={avgDurationMs > 0 ? formatDurationMs(avgDurationMs) : "—"}
+          value={avgDurationMs > 0 ? formatDurationMs(avgDurationMs) : "-"}
           label={t(($) => $.tab_body.activity.avg_duration_label)}
         />
         <Metric
@@ -308,7 +308,7 @@ export function SuccessRate({
     <Tooltip>
       <TooltipTrigger render={<span tabIndex={0} />}>
         {rate === null
-          ? "—"
+          ? "-"
           : labelled
             ? t(($) => $.tab_body.activity.success_pct, { percent: rate })
             : `${rate}%`}
@@ -586,7 +586,7 @@ function TaskTitle({ task, title }: { task: AgentTask; title: string }) {
     return <span className="min-w-0 truncate text-body">{title}</span>;
   }
   // The snapshot lets the row stay anchored on issue.title while the user
-  // can still dwell to see the trigger context — the same pattern as GitHub
+  // can still dwell to see the trigger context 鈥?the same pattern as GitHub
   // Actions surfacing the commit message on hover.
   return (
     <Tooltip>
@@ -623,7 +623,7 @@ function OpenIssueIconLink({ issueRef }: { issueRef: IssueRouteRef }) {
 }
 
 // The rows are intentionally non-clickable so neither destination is
-// privileged — issue detail and transcript are equally valid follow-ups.
+// privileged 鈥?issue detail and transcript are equally valid follow-ups.
 // focus-within keeps the action slot reachable for keyboard users; touch
 // screens have no hover, so there the slot stays visible.
 const HOVER_ACTIONS_CLASS =
@@ -641,11 +641,11 @@ function LiveTaskRow({
   const timeAgo = useTimeAgo();
   const paths = useWorkspacePaths();
   const [cancelling, setCancelling] = useState(false);
-  const { cfg, hasIssue, issue, issueRef, title, SourceIcon, sourceLabel, sourceFallback, statusLabel } =
+  const { cfg, hasIssue, issue, issueRef, title, SourceIcon, sourceLabel, sourceFallback, failureLabel, statusLabel } =
     useTaskRowModel(task);
   const Icon = cfg.icon;
   const isRunning = task.status === "running";
-  // Queued tasks have no messages yet — hiding the transcript button avoids
+  // Queued tasks have no messages yet 鈥?hiding the transcript button avoids
   // a guaranteed "No execution data recorded." dialog open.
   const showTranscript = task.status !== "queued";
   const showCancel =
@@ -658,7 +658,7 @@ function LiveTaskRow({
     setCancelling(true);
     try {
       await api.cancelTaskById(task.id);
-      // No manual invalidate needed — the task:cancelled WS event flows
+      // No manual invalidate needed 鈥?the task:cancelled WS event flows
       // through useRealtimeSync's `task:` prefix path which already
       // invalidates snapshot + per-agent + per-issue task lists.
     } catch (e) {
@@ -667,75 +667,15 @@ function LiveTaskRow({
     }
   };
 
-  const isTerminalStatus =
-    task.status === "completed" ||
-    task.status === "failed" ||
-    task.status === "cancelled";
-  const sourceFallback = !hasIssue
-    ? task.kind === "quick_create"
-      ? isTerminalStatus
-        ? t(($) => $.tab_body.activity.source_quick_create)
-        : t(($) => $.tab_body.activity.source_creating_issue)
-      : task.chat_session_id
-        ? t(($) => $.tab_body.activity.source_chat_session)
-        : task.autopilot_run_id
-          ? t(($) => $.tab_body.activity.source_autopilot_run)
-          : t(($) => $.tab_body.activity.source_untracked)
-    : null;
-
-  const SourceIcon = hasIssue
-    ? Hash
-    : task.chat_session_id
-      ? MessageSquare
-      : task.autopilot_run_id
-        ? Workflow
-        : CircleHelp;
-  const sourceLabel = hasIssue
-    ? t(($) => $.tab_body.activity.source_issue)
-    : task.chat_session_id
-      ? t(($) => $.tab_body.activity.source_chat)
-      : task.autopilot_run_id
-        ? t(($) => $.tab_body.activity.source_autopilot)
-        : t(($) => $.tab_body.activity.source_untracked);
-
-  const timeText =
-    timeMode === "active"
-      ? activeTaskTimeText(task, t, timeAgo)
-      : task.completed_at
-        ? timeAgo(task.completed_at)
-        : "—";
-
-  // Failure reason. The back-end emits "" on non-failed tasks (omitempty
-  // strips it on the wire) so the truthy guard is the right shape.
-  // failureReasonLabel takes the raw open string because the taxonomy grows,
-  // so there is no enum to cast to. Cancelled rows get a
-  // label only when the SERVER cancelled them for a persisted reason
-  // (worktree claim gate, preserved-work delivery); a user's own cancel
-  // stays a plain "Cancelled".
-  const failureLabel =
-    task.status === "failed"
-      ? failureReasonLabel(task.failure_reason, t)
-      : cancelReasonLabel(task, t);
+  const timeText = task.completed_at ? timeAgo(task.completed_at) : activeTaskTimeText(task, t, timeAgo);
   const cleanupLabel = hasCleanupWarning(task) ? cleanupWarningLabel(t) : null;
-  const statusLabel = cancellationActorLabel(task, t) ?? taskStatusLabel(task.status, t);
-
-  // Only show duration for terminal rows. An active row's duration is
-  // inferred from the timeText already ("Started 2m ago") and adding a
-  // second time bubble next to it just clutters the line.
   let durationText: string | null = null;
-  if (timeMode === "completed" && task.started_at && task.completed_at) {
+  if (task.started_at && task.completed_at) {
     const dur =
       new Date(task.completed_at).getTime() -
       new Date(task.started_at).getTime();
     if (dur > 0) durationText = formatDurationMs(dur);
   }
-
-  const rowClass =
-    timeMode === "completed"
-      ? "group flex items-center gap-3 px-3 py-3 transition-colors hover:bg-muted/30"
-      : `group flex items-center gap-3 rounded-md border px-3 py-3 ${
-          isRunning ? "border-brand/40 bg-brand/5" : ""
-        }`;
   return (
     <div className="group flex items-center gap-3 px-3 py-2.5">
       <span
@@ -759,7 +699,7 @@ function LiveTaskRow({
           <span className={cn("shrink-0", issue && "font-mono")}>
             {issue?.identifier ?? sourceFallback ?? sourceLabel}
           </span>
-          <span aria-hidden="true">·</span>
+          <span aria-hidden="true">路</span>
           <span className={cn("truncate", cfg.color)}>{statusLabel}</span>
         </div>
         <div className="flex min-w-0">
@@ -790,7 +730,7 @@ function LiveTaskRow({
               <span className="text-destructive">{failureLabel}</span>
             </>
           )}
-          {/* Accountable member (MUL-4302 §9): whose behalf this run is on.
+          {/* Accountable member (MUL-4302 搂9): whose behalf this run is on.
               A leading separator keeps the avatar on the same middot rhythm as
               the rest of the meta line instead of glued to the duration. The
               guard mirrors the badge's own render condition (avatar-only needs
@@ -903,14 +843,14 @@ const RecentTaskRow = memo(function RecentTaskRow({
           </span>
         )}
       </div>
-      {/* Accountable member (MUL-4302 §9): whose behalf this run is on. */}
+      {/* Accountable member (MUL-4302 搂9): whose behalf this run is on. */}
       {task.attribution?.initiator && (
         <AttributionBadge attribution={task.attribution} variant="avatar" />
       )}
       <span className="shrink-0 text-caption text-muted-foreground">
         <span className={cfg.color}>{statusLabel}</span>
         <Sep />
-        {task.completed_at ? timeAgo(task.completed_at) : "—"}
+        {task.completed_at ? timeAgo(task.completed_at) : "-"}
         {durationText && (
           <span className="hidden sm:inline">
             <Sep />
@@ -936,7 +876,7 @@ const RecentTaskRow = memo(function RecentTaskRow({
 function Sep() {
   // mx-1 puts visible whitespace around the dot; without it inline JSX
   // collapses neighbouring tokens into one word at a glance.
-  return <span className="mx-1 text-faint-foreground">·</span>;
+  return <span className="mx-1 text-faint-foreground">路</span>;
 }
 
 function taskStatusLabel(status: AgentTask["status"], t: AgentsT): string {
@@ -975,7 +915,7 @@ function activeTaskTimeText(task: AgentTask, t: AgentsT, timeAgo: TimeAgoFn): st
  * aligned across rows.
  */
 export function formatDurationMs(ms: number): string {
-  if (ms <= 0) return "—";
+  if (ms <= 0) return "-";
   if (ms < 60_000) {
     return `${Math.max(1, Math.round(ms / 1000))}s`;
   }

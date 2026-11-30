@@ -35,12 +35,12 @@ func TestAutopilotMessageExecutionModeMigration(t *testing.T) {
 	`); err != nil {
 		t.Fatalf("create pre-migration autopilot table: %v", err)
 	}
-	applyMigrationFile(t, ctx, conn.Conn(), "592_autopilot_execution_mode_message.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "771_autopilot_execution_mode_message.up.sql")
 	if _, err := conn.Exec(ctx, `INSERT INTO autopilot (execution_mode) VALUES ('message')`); err != nil {
 		t.Fatalf("insert message mode after up migration: %v", err)
 	}
 
-	applyMigrationFile(t, ctx, conn.Conn(), "592_autopilot_execution_mode_message.down.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "771_autopilot_execution_mode_message.down.sql")
 	var mode string
 	if err := conn.QueryRow(ctx, `SELECT execution_mode FROM autopilot`).Scan(&mode); err != nil {
 		t.Fatalf("read downgraded mode: %v", err)
@@ -91,8 +91,8 @@ func TestInboxItemAutopilotMessageMigration(t *testing.T) {
 		t.Fatalf("create pre-migration inbox_item: %v", err)
 	}
 
-	applyMigrationFile(t, ctx, conn.Conn(), "593_inbox_item_autopilot_message.up.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "594_inbox_item_dedupe_key_index.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "772_inbox_item_autopilot_message.up.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "773_inbox_item_dedupe_key_index.up.sql")
 	if _, err := conn.Exec(ctx, `
 		INSERT INTO inbox_item (workspace_id, dedupe_key)
 		VALUES ('00000000-0000-0000-0000-000000000001', 'autopilot_report:run-1')
@@ -114,8 +114,8 @@ func TestInboxItemAutopilotMessageMigration(t *testing.T) {
 		t.Fatalf("insert NULL dedupe keys: %v", err)
 	}
 
-	applyMigrationFile(t, ctx, conn.Conn(), "594_inbox_item_dedupe_key_index.down.sql")
-	applyMigrationFile(t, ctx, conn.Conn(), "593_inbox_item_autopilot_message.down.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "773_inbox_item_dedupe_key_index.down.sql")
+	applyMigrationFile(t, ctx, conn.Conn(), "772_inbox_item_autopilot_message.down.sql")
 	var columns int
 	if err := conn.QueryRow(ctx, `
 		SELECT count(*) FROM information_schema.columns

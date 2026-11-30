@@ -291,7 +291,7 @@ export function ChatSessionHeader({
               render={<AppLink href={wsPaths.agentDetail(agent.id)} />}
             >
               <UserRound className="h-4 w-4" />
-              {t(($) => $.header.view_profile)}
+              {t(($) => $.header.agent_settings)}
             </DropdownMenuItem>
           )}
           <DropdownMenuSeparator />

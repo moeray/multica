@@ -5,6 +5,7 @@ import {
   Zap, Play, Clock, Plus, Trash2, CheckCircle2, XCircle, Loader2, Pencil,
   Ban, ChevronDown, ChevronRight, MoreHorizontal, Link2, ArrowUpRight, FilePlus2,
   Webhook, RotateCw, Server, FileQuestion, FileText, Square, Archive,
+  MessageSquare,
 } from "@multica/ui/icons";
 import { useQuery } from "@tanstack/react-query";
 import { autopilotDetailOptions, autopilotRunsOptions, autopilotRunOptions } from "@multica/core/autopilots/queries";
@@ -118,10 +119,11 @@ const TRIGGER_ICON: Record<AutopilotTrigger["kind"], typeof Clock> = {
 const PROPERTY_TRIGGER =
   "flex min-w-0 items-center gap-1.5 rounded-sm text-caption outline-none transition-colors hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring/50 disabled:cursor-default";
 
-const OUTPUT_MODES: AutopilotExecutionMode[] = ["create_issue", "run_only"];
+const OUTPUT_MODES: AutopilotExecutionMode[] = ["create_issue", "run_only", "message"];
 const OUTPUT_MODE_ICONS: Record<AutopilotExecutionMode, typeof FilePlus2> = {
   create_issue: FilePlus2,
   run_only: Play,
+  message: MessageSquare,
 };
 
 // A run that already happened is an instant in the reader's day, so it reads in

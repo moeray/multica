@@ -118,6 +118,7 @@ func defaultNotificationBody(notifType, body string, details []byte) string {
 		return ""
 	}
 }
+
 var emptyDetails = []byte("{}")
 
 // parseMentions extracts mentions from markdown content.
@@ -764,6 +765,21 @@ func notifyIssueSubscribers(
 ) (map[string]bool, map[string]bool) {
 	notified := map[string]bool{}
 	tierSuppressed := map[string]bool{}
+
+	// Resolve the handoff question once for the whole subscriber list, rather
+	// than per row. A built-in key answers without a query, so the common path
+	// still performs no I/O. (MUL-7379)
+	//
+	// FAIL OPEN. A catalog read can only fail for a CUSTOM status, and the two
+	// outcomes are not symmetric: a spare inbox row costs one dismissal, while
+	// a dropped one silently strands the issue on a status whose whole purpose
+	// is to be waited on, with no other signal to the delegated subscriber.
+	statusIsHandoff, err := issueStatusIsHandoff(ctx, queries, parseUUID(workspaceID), issueStatus)
+	if err != nil {
+		slog.Warn("resolve issue status handoff for delegated delivery; delivering",
+			"issue_id", subscriberIssueID, "status", issueStatus, "error", err)
+		statusIsHandoff = true
+	}
 
 	subs, err := queries.ListIssueSubscribers(ctx, parseUUID(subscriberIssueID))
 	if err != nil {

@@ -2537,6 +2537,58 @@ func TestCodexStartOrResumeThreadResumesPriorThread(t *testing.T) {
 	}
 }
 
+func TestCodexStartOrResumeThreadFallsBackOnProviderMismatch(t *testing.T) {
+	t.Parallel()
+
+	c, fs, _ := newTestCodexClient(t)
+
+	wait := drainRPCScript(t, c, fs, []rpcResponse{
+		{
+			method: "thread/resume",
+			result: json.RawMessage(`{"thread":{"id":"thr_old","modelProvider":"openai"}}`),
+			assertFn: func(t *testing.T, params map[string]any) {
+				if params["threadId"] != "thr_old" {
+					t.Errorf("threadId = %v, want thr_old", params["threadId"])
+				}
+				if params["model"] != "hy4std" {
+					t.Errorf("resume model = %v, want hy4std", params["model"])
+				}
+				if params["modelProvider"] != "wb-proxy" {
+					t.Errorf("resume modelProvider = %v, want wb-proxy", params["modelProvider"])
+				}
+			},
+		},
+		{
+			method: "thread/start",
+			result: json.RawMessage(`{"thread":{"id":"thr_new"}}`),
+			assertFn: func(t *testing.T, params map[string]any) {
+				if params["model"] != "hy4std" {
+					t.Errorf("start model = %v, want hy4std", params["model"])
+				}
+				if params["modelProvider"] != "wb-proxy" {
+					t.Errorf("start modelProvider = %v, want wb-proxy", params["modelProvider"])
+				}
+			},
+		},
+	})
+	defer wait()
+
+	threadID, resumed, err := c.startOrResumeThread(
+		context.Background(),
+		ExecOptions{Cwd: "/work", Model: "wb-proxy/hy4std", ResumeSessionID: "thr_old"},
+		slog.Default(),
+	)
+	if err != nil {
+		t.Fatalf("startOrResumeThread: %v", err)
+	}
+	if threadID != "thr_new" {
+		t.Errorf("threadID = %q, want thr_new after provider mismatch", threadID)
+	}
+	if resumed {
+		t.Error("resumed should be false after provider mismatch")
+	}
+}
+
 // codexRuntimeBriefCanary stands in for the Multica runtime brief the daemon
 // would inline if developerInstructions were ever wired back up.
 const codexRuntimeBriefCanary = "MULTICA-RUNTIME-BRIEF-CANARY"

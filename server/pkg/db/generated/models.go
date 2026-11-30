@@ -198,6 +198,7 @@ type AgentTaskQueue struct {
 	DocID        pgtype.UUID `json:"doc_id"`
 	DocThreadID  pgtype.UUID `json:"doc_thread_id"`
 	DocCommentID pgtype.UUID `json:"doc_comment_id"`
+	DedupeKey    pgtype.Text `json:"dedupe_key"`
 }
 
 type AgentToLabel struct {
@@ -503,6 +504,7 @@ type ChannelInstallation struct {
 	InstalledAt      pgtype.Timestamptz `json:"installed_at"`
 	CreatedAt        pgtype.Timestamptz `json:"created_at"`
 	UpdatedAt        pgtype.Timestamptz `json:"updated_at"`
+	Purpose          string             `json:"purpose"`
 }
 
 type ChannelMediaPendingObject struct {
@@ -637,6 +639,10 @@ type ChatMessage struct {
 	ChannelOutboundMessageIds     []string           `json:"channel_outbound_message_ids"`
 	ChannelTypingSettled          bool               `json:"channel_typing_settled"`
 	WakeupID                      pgtype.UUID        `json:"wakeup_id"`
+	ActorAgentID                  pgtype.UUID        `json:"actor_agent_id"`
+	ReviewPassed                  pgtype.Bool        `json:"review_passed"`
+	DedupeKey                     pgtype.Text        `json:"dedupe_key"`
+	ContextTaskID                 pgtype.UUID        `json:"context_task_id"`
 }
 
 type ChatPinnedAgent struct {
@@ -1127,6 +1133,44 @@ type InboxItem struct {
 	SnoozedUntil  pgtype.Timestamptz `json:"snoozed_until"`
 	SnoozedAt     pgtype.Timestamptz `json:"snoozed_at"`
 	ReturnedAt    pgtype.Timestamptz `json:"returned_at"`
+	ChatSessionID pgtype.UUID        `json:"chat_session_id"`
+	ChatMessageID pgtype.UUID        `json:"chat_message_id"`
+	DedupeKey     pgtype.Text        `json:"dedupe_key"`
+}
+
+type InboxLarkDelivery struct {
+	ID                pgtype.UUID        `json:"id"`
+	WorkspaceID       pgtype.UUID        `json:"workspace_id"`
+	InboxItemID       pgtype.UUID        `json:"inbox_item_id"`
+	RecipientMemberID pgtype.UUID        `json:"recipient_member_id"`
+	InstallationID    pgtype.UUID        `json:"installation_id"`
+	ChannelUserID     string             `json:"channel_user_id"`
+	IdempotencyKey    string             `json:"idempotency_key"`
+	Payload           []byte             `json:"payload"`
+	Status            string             `json:"status"`
+	Attempts          int32              `json:"attempts"`
+	NextAttemptAt     pgtype.Timestamptz `json:"next_attempt_at"`
+	ClaimToken        pgtype.UUID        `json:"claim_token"`
+	ClaimExpiresAt    pgtype.Timestamptz `json:"claim_expires_at"`
+	LastError         pgtype.Text        `json:"last_error"`
+	CancelledReason   pgtype.Text        `json:"cancelled_reason"`
+	DeliveredAt       pgtype.Timestamptz `json:"delivered_at"`
+	CreatedAt         pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt         pgtype.Timestamptz `json:"updated_at"`
+}
+
+type InboxLarkDestination struct {
+	ID             pgtype.UUID        `json:"id"`
+	WorkspaceID    pgtype.UUID        `json:"workspace_id"`
+	MemberID       pgtype.UUID        `json:"member_id"`
+	InstallationID pgtype.UUID        `json:"installation_id"`
+	ChannelUserID  string             `json:"channel_user_id"`
+	Status         string             `json:"status"`
+	LastTestStatus pgtype.Text        `json:"last_test_status"`
+	LastTestError  pgtype.Text        `json:"last_test_error"`
+	LastTestAt     pgtype.Timestamptz `json:"last_test_at"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	UpdatedAt      pgtype.Timestamptz `json:"updated_at"`
 }
 
 type InstanceTelemetryState struct {
@@ -1173,6 +1217,7 @@ type Issue struct {
 	DuplicateOfIssueID  pgtype.UUID        `json:"duplicate_of_issue_id"`
 	RequesterUserID     pgtype.UUID        `json:"requester_user_id"`
 	DescriptionRevision int64              `json:"description_revision"`
+	ReviewGeneration    int64              `json:"review_generation"`
 }
 
 type IssueBlocker struct {
