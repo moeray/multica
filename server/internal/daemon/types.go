@@ -152,6 +152,7 @@ type Task struct {
 	ChatSkillMessage              *string                `json:"chat_skill_message,omitempty"`               // verified member-authored input only; excludes system kickoff and agent messages
 	ChatResumeMessage             *string                `json:"chat_resume_message,omitempty"`              // input excluding guidance already in PriorSessionID
 	ChatMessageAttachments        []ChatAttachmentMeta   `json:"chat_message_attachments,omitempty"`         // attachments linked to the chat message; agent uses these to `multica attachment download <id>`
+	ChatContextMessages           []ChatContextMessage   `json:"chat_context_messages,omitempty"`            // server-authored messages stamped for this turn; rendered in the per-turn prompt (MP-68)
 	ChatIntro                     bool                   `json:"chat_intro,omitempty"`                       // legacy compatibility for historical is_agent_intro sessions; new agent creation no longer creates these chats
 	RegenerateQuickActionsFor     string                 `json:"regenerate_quick_actions_for,omitempty"`     // set only by servers predating server-side quick-actions generation (MUL-5573). Read as a REFUSAL marker, never executed: see the guard in runTask
 	AutopilotRunID                string                 `json:"autopilot_run_id,omitempty"`                 // non-empty for autopilot run_only tasks
@@ -159,6 +160,7 @@ type Task struct {
 	AutopilotTitle                string                 `json:"autopilot_title,omitempty"`                  // autopilot title used as task context
 	AutopilotDescription          string                 `json:"autopilot_description,omitempty"`            // autopilot description used as task prompt
 	AutopilotSource               string                 `json:"autopilot_source,omitempty"`                 // manual, schedule, webhook, or api
+	AutopilotExecutionMode        string                 `json:"autopilot_execution_mode,omitempty"`         // create_issue, run_only, or message
 	AutopilotTriggerPayload       json.RawMessage        `json:"autopilot_trigger_payload,omitempty"`        // optional trigger payload for webhook/api runs
 	DocID                         string                 `json:"doc_id,omitempty"`                           // non-empty for doc discussion tasks (MUL-9933)
 	DocThreadID                   string                 `json:"doc_thread_id,omitempty"`                    // the discussion's first comment; replies go under it
@@ -225,6 +227,18 @@ type ChatAttachmentMeta struct {
 	ID          string `json:"id"`
 	Filename    string `json:"filename"`
 	ContentType string `json:"content_type,omitempty"`
+}
+
+// ChatContextMessage is a server-authored message stamped for this turn but not
+// produced by any turn — today, a review result mirrored back into the chat.
+// The server answers which rows belong to this turn (MP-68); the daemon only
+// renders them, in the per-turn prompt.
+type ChatContextMessage struct {
+	ID           string `json:"id"`
+	MessageKind  string `json:"message_kind,omitempty"`
+	ReviewPassed *bool  `json:"review_passed,omitempty"`
+	Content      string `json:"content"`
+	CreatedAt    string `json:"created_at,omitempty"`
 }
 
 // CoalescedCommentData mirrors the server-side struct (handler.CoalescedCommentData):
@@ -345,6 +359,7 @@ type TaskResult struct {
 	WorkDir    string `json:"work_dir,omitempty"`   // working directory used during execution
 	// DurableWorkDir replaces WorkDir only after a disposable local worktree
 	// was finalized and its removal was confirmed. Empty keeps WorkDir authoritative.
+	// Cleanup residue may remain when CleanupWarning is set; the branch is still the deliverable.
 	DurableWorkDir     string `json:"durable_work_dir,omitempty"`
 	EnvRoot            string `json:"-"` // env root dir for writing GC metadata (not sent to server)
 	FailureReason      string `json:"-"` // classifier forwarded to FailTask on the blocked path; empty falls back to 'agent_error'
@@ -358,8 +373,12 @@ type TaskResult struct {
 	// abandoned as unresumable (GH #6066). Forwarded on every terminal path,
 	// including the completed one: a fresh-session retry that SUCCEEDS is
 	// precisely when the abandoned id would otherwise stay selectable.
-	RetiredSessionID string           `json:"-"`
-	Usage            []TaskUsageEntry `json:"usage,omitempty"` // per-model token usage
+	RetiredSessionID string `json:"-"`
+	// CleanupWarning is set when a completed run delivered its work but the
+	// disposable task worktree could not be fully removed. It rides the
+	// completion callback as a warning, never as a failure.
+	CleanupWarning string           `json:"-"`
+	Usage          []TaskUsageEntry `json:"usage,omitempty"` // per-model token usage
 }
 
 // PluginHookTool is one agent-trigger plugin hook, as the agent will see it.

@@ -70,6 +70,8 @@
     "failed_after": "{{elapsed}}後に失敗",
     "finished_in": "{{elapsed}}で完了",
     "no_response": "エージェントはテキストの返信なしでこのターンを終了しました。",
+    "review_result_passed": "レビュー承認",
+    "review_result_failed": "レビュー却下",
     "failure": {
       "agent_error": "エージェントでエラーが発生し、返信を完了できませんでした。もう一度お試しください。",
       "timeout": "処理に時間がかかりすぎたため、完了前に停止しました。もう一度お試しいただくか、リクエストを分けてみてください。",
@@ -260,6 +262,48 @@
     "row_actions_aria": "チャットの操作",
     "wakeup_preview": "報告に戻りました",
     "wakeup_active": "報告待ち"
+  },
+  "channel": {
+    "feishu": "Feishu",
+    "current": "現在",
+    "historical": "履歴",
+    "current_binding": "現在の連携",
+    "historical_session": "過去のセッション",
+    "change_binding": "紐付け先を変更",
+    "binding_dialog": {
+      "description": "新しい Feishu メッセージは選択したチャットに届きます。現在のチャットは履歴として残り、実行中の返信は元のルートを維持します。",
+      "list_aria": "このエージェントのアクティブなチャット",
+      "conflict": "連携済み",
+      "empty": "このエージェントに他のアクティブなチャットはありません。",
+      "cancel": "キャンセル",
+      "confirm": "紐付けを切り替える",
+      "switching": "切り替え中...",
+      "conflict_error": "このチャットにはすでに有効な連携があるか、Feishu のルートが変更されました。もう一度お試しください。",
+      "forbidden_error": "この Feishu 連携は変更できません。",
+      "not_found_error": "このチャットは利用できなくなりました。",
+      "generic_error": "紐付けを変更できませんでした。もう一度お試しください。"
+    },
+    "rebind": "再紐付け",
+    "rebind_dialog": {
+      "description": "このチャットは以前 Feishu 経由で使われていました。再紐付けすると、Feishu のメッセージが再びここに届きます。",
+      "confirm": "再紐付け",
+      "rebinding": "紐付け中...",
+      "cancel": "キャンセル",
+      "conflict_error": "この Feishu トークは別のチャットに紐付いています。そのチャットで「紐付け先を変更」を使ってこちらに戻してください。",
+      "forbidden_error": "この紐付けを変更する権限がありません。",
+      "not_found_error": "このチャットは利用できません。",
+      "generic_error": "再紐付けに失敗しました。もう一度お試しください。",
+      "unavailable_title": "紐付けを復元できません",
+      "unavailable": "旧バージョンがこのチャットの Feishu 紐付けを削除したため、元の Feishu トークが記録に残っていません。Feishu でエージェントにメッセージを送り、新しいチャットで「紐付け先を変更」を使ってこちらに戻してください。",
+      "close": "了解しました"
+    },
+    "archive_binding": {
+      "title": "アーカイブして Feishu との紐付けを解除しますか？",
+      "description": "このチャットは現在 Feishu の受信先です。アーカイブすると Feishu のメッセージは届かなくなります。アーカイブを解除して再紐付けすると復元できます。",
+      "cancel": "キャンセル",
+      "confirm": "アーカイブ",
+      "archiving": "アーカイブ中..."
+    }
   },
   "header": {
     "agent_settings": "エージェント設定",

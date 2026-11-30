@@ -4,6 +4,7 @@ import { z } from "zod";
 import { ApiClient, ApiError } from "./client";
 import { parseWithFallback } from "./schema";
 import { CreateIssueResponseSchema } from "./schemas";
+import { EMPTY_LARK_INBOX_SETTINGS } from "./schemas";
 
 // Helper: stub fetch with a single JSON response. Status defaults to 200.
 function stubFetchJson(body: unknown, status = 200) {
@@ -37,6 +38,16 @@ describe("ApiClient schema fallback", () => {
       stubFetchJson({ pinned_at: 123 });
       await expect(client.setWorkspacePinned("ws-1", true)).resolves.toEqual({ pinned_at: null });
       expect(vi.mocked(fetch).mock.calls[0]?.[1]).toMatchObject({ method: "PUT", body: JSON.stringify({ pinned: true }) });
+    });
+  });
+
+  describe("Lark inbox settings", () => {
+    it("degrades a malformed destination response to the no-destination shape", async () => {
+      stubFetchJson({ configured: "yes", destination: { id: 1 }, targets: "nope" });
+      const client = new ApiClient("https://api.example.test");
+      await expect(client.getLarkInboxSettings("ws-1")).resolves.toEqual(
+        EMPTY_LARK_INBOX_SETTINGS,
+      );
     });
   });
 

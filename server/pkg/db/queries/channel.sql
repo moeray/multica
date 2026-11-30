@@ -96,7 +96,8 @@ WHERE id = sqlc.arg('id')
 -- `Config []byte`), so we pin the app_id arg to ::text to get AppID string.
 SELECT * FROM channel_installation
 WHERE channel_type = sqlc.arg('channel_type')
-  AND config ->> 'app_id' = sqlc.arg('app_id')::text;
+  AND config ->> 'app_id' = sqlc.arg('app_id')::text
+  AND purpose = 'agent';
 
 -- name: GetChannelInstallationOwnerByAppID :one
 -- Identifies the LIVE owner of a (channel_type, config->>'app_id') routing slot
@@ -198,9 +199,10 @@ WITH dead AS (
       AND (
             (ci.status = 'revoked'
                 AND NOT (ci.workspace_id = sqlc.arg('workspace_id')
+                         AND ci.purpose = 'agent'
                          AND ci.agent_id = sqlc.arg('agent_id')))
          OR NOT EXISTS (SELECT 1 FROM workspace w WHERE w.id = ci.workspace_id)
-         OR NOT EXISTS (SELECT 1 FROM agent a WHERE a.id = ci.agent_id)
+         OR (ci.purpose = 'agent' AND NOT EXISTS (SELECT 1 FROM agent a WHERE a.id = ci.agent_id))
       )
     RETURNING ci.id
 ),
@@ -253,6 +255,20 @@ cleared_binding_tokens AS (
 cleared_user_bindings AS (
     DELETE FROM channel_user_binding
     WHERE installation_id IN (SELECT id FROM dead)
+),
+cleared_inbox_destinations AS (
+    DELETE FROM inbox_lark_destination
+    WHERE installation_id IN (SELECT id FROM dead)
+),
+cancelled_inbox_deliveries AS (
+    UPDATE inbox_lark_delivery
+    SET status = 'cancelled',
+        cancelled_reason = 'target_removed',
+        claim_token = NULL,
+        claim_expires_at = NULL,
+        updated_at = now()
+    WHERE installation_id IN (SELECT id FROM dead)
+      AND status IN ('pending', 'retry')
 ),
 cleared_inbound_dedup AS (
     DELETE FROM channel_inbound_message_dedup
@@ -336,6 +352,21 @@ cleared_user_bindings AS (
     DELETE FROM channel_user_binding AS user_binding
     WHERE user_binding.installation_id = @installation_id
     RETURNING user_binding.id
+),
+cleared_inbox_destinations AS (
+    DELETE FROM inbox_lark_destination AS destination
+    WHERE destination.installation_id = @installation_id
+    RETURNING destination.id
+),
+cancelled_inbox_deliveries AS (
+    UPDATE inbox_lark_delivery
+    SET status = 'cancelled',
+        cancelled_reason = 'target_removed',
+        claim_token = NULL,
+        claim_expires_at = NULL,
+        updated_at = now()
+    WHERE installation_id = @installation_id
+      AND status IN ('pending', 'retry')
 )
 SELECT
     (SELECT count(*) FROM cleared_user_bindings)::bigint AS user_bindings,
@@ -422,6 +453,7 @@ DELETE FROM channel_installation WHERE id IN (SELECT id FROM doomed);
 SELECT * FROM channel_installation
 WHERE workspace_id = sqlc.arg('workspace_id')
   AND channel_type = sqlc.arg('channel_type')
+  AND purpose = 'agent'
 ORDER BY created_at ASC;
 
 -- name: ListActiveChannelInstallations :many
@@ -442,6 +474,7 @@ JOIN workspace w ON w.id = ci.workspace_id
 JOIN agent a ON a.id = ci.agent_id
 WHERE ci.status = 'active'
   AND ci.channel_type = sqlc.arg('channel_type')
+  AND ci.purpose = 'agent'
 ORDER BY ci.created_at ASC;
 
 -- name: ListAllActiveChannelInstallations :many
@@ -458,6 +491,7 @@ SELECT ci.* FROM channel_installation ci
 JOIN workspace w ON w.id = ci.workspace_id
 JOIN agent a ON a.id = ci.agent_id
 WHERE ci.status = 'active'
+  AND ci.purpose = 'agent'
 ORDER BY ci.created_at ASC;
 
 -- name: SetChannelInstallationStatus :exec
@@ -729,17 +763,22 @@ RETURNING *;
 -- chat_session is never treated as a Feishu reply target.
 SELECT * FROM channel_chat_session_binding
 WHERE chat_session_id = sqlc.arg('chat_session_id')
-  AND channel_type = sqlc.arg('channel_type');
+  AND channel_type = sqlc.arg('channel_type')
+  AND retired_at IS NULL;
 
 -- name: GetChannelChatSessionBindingBySessionAny :one
--- Channel-agnostic reverse lookup: which channel, if any, is behind this
--- chat_session? UNIQUE (chat_session_id) guarantees at most one row, so a
--- caller that only needs to READ the binding never has to name the channel it
--- is hoping for — and therefore cannot go blind on a channel added later.
--- The channel_type-scoped variant above stays for the outbound senders, which
--- are per-platform by construction and must not deliver into a foreign one.
+-- Channel-agnostic reverse lookup for readers: which channel, if any, is
+-- behind this chat_session? A Chat may keep historical bindings, so prefer the
+-- active route and otherwise return the newest retired one. Callers that only
+-- need to READ the binding never have to name the channel they are hoping for
+-- — and therefore cannot go blind on a channel added later. The
+-- channel_type-scoped variant above stays for the outbound senders, which are
+-- per-platform by construction, need the ACTIVE route, and must not deliver
+-- into a foreign one.
 SELECT * FROM channel_chat_session_binding
-WHERE chat_session_id = $1;
+WHERE chat_session_id = $1
+ORDER BY (retired_at IS NULL) DESC, route_revision DESC, created_at DESC
+LIMIT 1;
 
 -- name: ListChannelChatSessionBindingsBySessions :many
 -- Batch projection for Chat list responses. Historical bindings are retained,
@@ -747,6 +786,30 @@ WHERE chat_session_id = $1;
 -- reports itself as the current route.
 SELECT * FROM channel_chat_session_binding
 WHERE chat_session_id = ANY(@chat_session_ids::uuid[]);
+
+-- name: CreateActiveChannelChatSessionBinding :one
+-- Reuses an existing Chat as the current route. The caller has already retired
+-- the previous active route in this transaction; route_revision still advances
+-- across that retired history so delivery records remain ordered. The target
+-- Chat's current context generation is preserved, which keeps its transcript
+-- and provider-resume continuity intact.
+WITH next_route AS (
+    SELECT COALESCE(MAX(route_revision) + 1, 1)::bigint AS route_revision
+    FROM channel_chat_session_binding AS existing
+    WHERE existing.installation_id = @installation_id
+      AND existing.channel_chat_id = @channel_chat_id
+)
+INSERT INTO channel_chat_session_binding (
+    chat_session_id, installation_id, channel_type, channel_chat_id, chat_type,
+    config, route_revision, context_revision, history_start_message_id,
+    history_boundary_pending
+)
+SELECT
+    @chat_session_id, @installation_id, @channel_type, @channel_chat_id, @chat_type,
+    @config, next_route.route_revision, @context_revision,
+    sqlc.narg('history_start_message_id'), @history_boundary_pending
+FROM next_route
+RETURNING *;
 
 -- name: UpdateChannelChatSessionBindingReplyTarget :exec
 -- Advances the session's latest-trigger cursor, which drives the history
@@ -758,6 +821,7 @@ WITH current_route AS (
     SELECT current_binding.*
     FROM channel_chat_session_binding AS current_binding
     WHERE current_binding.chat_session_id = sqlc.arg('reply_chat_session_id')
+      AND current_binding.retired_at IS NULL
     FOR UPDATE OF current_binding
 ), closed_previous AS (
     UPDATE channel_chat_session_binding AS previous
@@ -790,19 +854,58 @@ SET last_message_id = sqlc.narg('last_message_id'),
 FROM current_route
 WHERE binding.id = current_route.id;
 
+-- name: MarkChannelChatSessionPendingFresh :one
+-- Persists a channel `/clear` intent until the next chat task is successfully
+-- created. RETURNING makes a missing binding an error instead of silently
+-- acknowledging a fresh start that was never stored.
+UPDATE channel_chat_session_binding
+SET pending_fresh = TRUE
+WHERE chat_session_id = $1 AND retired_at IS NULL
+RETURNING pending_fresh;
+
+-- name: LockChannelChatSessionPendingFresh :one
+-- EnqueueChatTask reads this under the same row lock and transaction that
+-- creates the task. A concurrent `/clear` therefore lands either before this
+-- task and is consumed by it, or after this task and remains for the next one.
+SELECT pending_fresh FROM channel_chat_session_binding
+WHERE chat_session_id = $1 AND retired_at IS NULL
+FOR UPDATE;
+
 -- name: LockChannelChatSessionBindingForContext :one
 -- Context mutations acquire this row after chat_session and before any
 -- channel_chat_context_generation row. Keeping the statements separate makes
 -- the lock order explicit and identical for append, /clear, and task enqueue.
 SELECT * FROM channel_chat_session_binding
-WHERE chat_session_id = $1
+WHERE chat_session_id = $1 AND retired_at IS NULL
 FOR UPDATE;
+
+-- name: LockChannelChatSessionBindingForTask :one
+-- A debounced channel task carries the binding revision that produced its
+-- input. That route may have been retired by /new or an explicit binding switch
+-- before the task flushes, but its already-sealed input must still enqueue on
+-- the old route. Prefer the exact captured binding; fall back to the Chat's
+-- current active binding only when no binding proof was supplied.
+SELECT * FROM channel_chat_session_binding
+WHERE chat_session_id = @chat_session_id
+  AND (
+    id = sqlc.narg('binding_id')
+    OR retired_at IS NULL
+  )
+ORDER BY (id = sqlc.narg('binding_id')) DESC, retired_at NULLS FIRST
+LIMIT 1
+FOR UPDATE;
+
+-- name: ClearChannelChatSessionPendingFresh :exec
+UPDATE channel_chat_session_binding
+SET pending_fresh = FALSE
+WHERE chat_session_id = $1 AND retired_at IS NULL;
 
 -- name: ClearChannelChatSessionPendingFreshForRevision :exec
 UPDATE channel_chat_session_binding
 SET pending_fresh = FALSE
 WHERE chat_session_id = @chat_session_id
-  AND context_revision = @revision;
+  AND context_revision = @revision
+  AND retired_at IS NULL;
 
 -- name: AdvanceChannelChatContextGeneration :one
 -- Opens a new agent-visible context while retaining the same Multica Chat.
@@ -819,6 +922,7 @@ WITH closed AS (
         pending_fresh = TRUE
     WHERE binding.chat_session_id = @chat_session_id
       AND binding.context_revision = @current_revision
+      AND binding.retired_at IS NULL
     RETURNING binding.*
 ), opened AS (
     INSERT INTO channel_chat_context_generation (
@@ -886,6 +990,25 @@ WHERE chat_session_id = @chat_session_id
 SELECT * FROM channel_chat_context_generation
 WHERE chat_session_id = @chat_session_id
   AND revision = @revision;
+
+-- name: GetLatestChannelChatContextGeneration :one
+SELECT * FROM channel_chat_context_generation
+WHERE chat_session_id = @chat_session_id
+ORDER BY revision DESC
+LIMIT 1;
+
+-- name: CreateChannelChatContextGeneration :one
+-- A web-only Chat has no channel generation yet. Binding it to a channel starts
+-- at revision 1 with a pending boundary, so the first inbound platform message
+-- is the start of that generation rather than a fabricated pre-binding point.
+INSERT INTO channel_chat_context_generation (
+    chat_session_id, revision, history_boundary_pending
+) VALUES (
+    @chat_session_id, 1, TRUE
+)
+ON CONFLICT (chat_session_id, revision) DO UPDATE
+SET chat_session_id = EXCLUDED.chat_session_id
+RETURNING *;
 
 -- name: DeleteChannelChatSessionBindingBySession :exec
 -- Application-layer integrity (replaces the old chat_session-FK ON DELETE
@@ -998,11 +1121,50 @@ FROM channel_chat_session_binding AS binding
 JOIN channel_chat_context_generation AS generation
   ON generation.chat_session_id = binding.chat_session_id
  AND generation.revision = @context_revision
-WHERE binding.chat_session_id = @chat_session_id
+WHERE binding.id = @binding_id
+  AND binding.chat_session_id = @chat_session_id
 RETURNING *;
 
 -- name: GetChannelTaskDelivery :one
 SELECT * FROM channel_task_delivery WHERE task_id = $1;
+
+-- name: GetLarkP2PChatSessionBindingForMember :one
+-- Resolves the existing Feishu p2p conversation between an agent and a member.
+-- p2p sessions are created with the member as creator (the sole human), which
+-- is the only stable link from a Multica member to the platform chat id: the
+-- chat id itself is opaque and cannot be derived from an open_id.
+SELECT binding.*
+FROM channel_chat_session_binding AS binding
+JOIN chat_session AS session ON session.id = binding.chat_session_id
+JOIN channel_installation AS installation ON installation.id = binding.installation_id
+WHERE installation.workspace_id = $1
+  AND installation.agent_id = $2
+  AND installation.channel_type = 'feishu'
+  AND installation.status = 'active'
+  AND binding.channel_type = 'feishu'
+  AND binding.chat_type = 'p2p'
+  AND binding.retired_at IS NULL
+  AND session.creator_id = $3
+  AND session.status = 'active'
+ORDER BY binding.created_at DESC, binding.id DESC
+LIMIT 1;
+
+-- name: CreateAutopilotChatTaskDelivery :one
+-- Freezes the outbound route for an autopilot message task. Unlike an inbound
+-- channel turn there is no trigger message or context generation to copy: the
+-- report is a new standalone message in the existing conversation.
+INSERT INTO channel_task_delivery (
+    task_id, binding_id, installation_id, channel_type, channel_chat_id, chat_type,
+    channel_message_id, channel_thread_id, channel_sender_id, route_revision, config
+)
+SELECT
+    @task_id, binding.id, binding.installation_id, binding.channel_type,
+    binding.channel_chat_id, binding.chat_type,
+    NULL, NULL, NULL, binding.route_revision, binding.config
+FROM channel_chat_session_binding AS binding
+WHERE binding.id = @binding_id
+  AND binding.retired_at IS NULL
+RETURNING *;
 
 -- name: CopyChannelTaskDelivery :exec
 INSERT INTO channel_task_delivery (

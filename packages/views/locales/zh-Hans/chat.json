@@ -70,6 +70,8 @@
     "failed_after": "{{elapsed}} 后失败",
     "finished_in": "用时 {{elapsed}} 完成",
     "no_response": "本轮已结束，智能体没有返回文字回复。",
+    "review_result_passed": "评审通过",
+    "review_result_failed": "评审不通过",
     "failure": {
       "agent_error": "智能体运行时出错，没能完成回复。请重试。",
       "timeout": "智能体处理超时，未能完成。可以重试，或把需求拆得更小一些。",
@@ -260,6 +262,48 @@
     "row_actions_aria": "聊天操作",
     "wakeup_preview": "回来汇报",
     "wakeup_active": "等待回来汇报"
+  },
+  "channel": {
+    "feishu": "飞书",
+    "current": "当前",
+    "historical": "历史",
+    "current_binding": "当前绑定",
+    "historical_session": "历史会话",
+    "change_binding": "更换绑定会话",
+    "binding_dialog": {
+      "description": "新收到的飞书消息会进入所选会话。当前会话会保留为历史，正在进行的回复不会被改写。",
+      "list_aria": "该智能体的活跃会话",
+      "conflict": "已绑定",
+      "empty": "该智能体没有其他活跃会话。",
+      "cancel": "取消",
+      "confirm": "切换绑定",
+      "switching": "切换中...",
+      "conflict_error": "该会话已有当前绑定，或飞书路由刚刚发生变化，请重试。",
+      "forbidden_error": "你无权更改此飞书绑定。",
+      "not_found_error": "该会话已不可用。",
+      "generic_error": "切换绑定失败，请重试。"
+    },
+    "rebind": "重新绑定",
+    "rebind_dialog": {
+      "description": "此会话此前通过飞书接收消息。重新绑定后，飞书消息会重新进入这里。",
+      "confirm": "重新绑定",
+      "rebinding": "绑定中...",
+      "cancel": "取消",
+      "conflict_error": "该飞书会话已被其他会话绑定。请打开那个会话，用「更换绑定会话」把绑定切回这里。",
+      "forbidden_error": "你无权更改此绑定。",
+      "not_found_error": "该会话已不可用。",
+      "generic_error": "重新绑定失败，请重试。",
+      "unavailable_title": "无法自动恢复绑定",
+      "unavailable": "旧版本删除了此会话的飞书绑定，系统已不记得对应的飞书会话。请在飞书里给智能体发一条消息，再到新会话里用「更换绑定会话」把消息接回这里。",
+      "close": "知道了"
+    },
+    "archive_binding": {
+      "title": "归档并断开飞书？",
+      "description": "此会话当前接收飞书消息。归档后将不再接收；取消归档并重新绑定即可恢复。",
+      "cancel": "取消",
+      "confirm": "归档",
+      "archiving": "归档中..."
+    }
   },
   "header": {
     "agent_settings": "智能体设置",

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 
 	"github.com/jackc/pgx/v5/pgtype"
@@ -10,6 +11,7 @@ import (
 	"github.com/multica-ai/multica/server/internal/handler"
 	"github.com/multica-ai/multica/server/internal/inbox"
 	"github.com/multica-ai/multica/server/internal/issuestatus"
+	"github.com/multica-ai/multica/server/internal/service"
 	"github.com/multica-ai/multica/server/internal/util"
 	db "github.com/multica-ai/multica/server/pkg/db/generated"
 	"github.com/multica-ai/multica/server/pkg/dbid"
@@ -22,6 +24,100 @@ type mention struct {
 	ID   string // user_id, agent_id, issue_id, or "all"
 }
 
+// statusLabels maps DB status values to human-readable labels for notifications.
+var statusLabels = map[string]string{
+	"backlog":     "Backlog",
+	"todo":        "Todo",
+	"in_progress": "In Progress",
+	"in_review":   "In Review",
+	"done":        "Done",
+	"blocked":     "Blocked",
+	"cancelled":   "Cancelled",
+}
+
+// priorityLabels maps DB priority values to human-readable labels for notifications.
+var priorityLabels = map[string]string{
+	"urgent": "Urgent",
+	"high":   "High",
+	"medium": "Medium",
+	"low":    "Low",
+	"none":   "No priority",
+}
+
+func statusLabel(s string) string {
+	if l, ok := statusLabels[s]; ok {
+		return l
+	}
+	return s
+}
+
+func priorityLabel(p string) string {
+	if l, ok := priorityLabels[p]; ok {
+		return l
+	}
+	return p
+}
+
+func dateLabel(s string) string {
+	if s == "" {
+		return "None"
+	}
+	return s
+}
+
+// defaultNotificationBody gives notifications a useful Feishu/inbox preview
+// when the caller has no body of its own. The structured details still remain
+// available to clients that render the event; this only fills the visible text.
+func defaultNotificationBody(notifType, body string, details []byte) string {
+	if body != "" {
+		return body
+	}
+	var d map[string]string
+	_ = json.Unmarshal(details, &d)
+	switch notifType {
+	case "status_changed":
+		from, to := statusLabel(d["from"]), statusLabel(d["to"])
+		if from != "" && to != "" {
+			return fmt.Sprintf("Status: %s → %s", from, to)
+		}
+		return "Status changed"
+	case "priority_changed":
+		from, to := priorityLabel(d["from"]), priorityLabel(d["to"])
+		if from != "" && to != "" {
+			return fmt.Sprintf("Priority: %s → %s", from, to)
+		}
+		return "Priority changed"
+	case "start_date_changed":
+		return fmt.Sprintf("Start date: %s → %s", dateLabel(d["from"]), dateLabel(d["to"]))
+	case "due_date_changed":
+		return fmt.Sprintf("Due date: %s → %s", dateLabel(d["from"]), dateLabel(d["to"]))
+	case "assignee_changed":
+		return "Assignee changed"
+	case "issue_assigned":
+		return "Assigned to you"
+	case "unassigned":
+		return "Unassigned from you"
+	case "reaction_added":
+		if d["emoji"] != "" {
+			return fmt.Sprintf("Reaction: %s", d["emoji"])
+		}
+		return "Reaction added"
+	case "task_failed":
+		return "The agent run failed. Open the issue for details."
+	case "mentioned":
+		return "You were mentioned."
+	case "new_comment":
+		return "New comment"
+	case "issue_subscribed":
+		return "You are subscribed to this issue."
+	case "quick_create_done":
+		return "Issue created from your quick-create request."
+	case "children_done":
+		return "All child issues are done."
+	default:
+		return ""
+	}
+}
 var emptyDetails = []byte("{}")
 
 // parseMentions extracts mentions from markdown content.
@@ -55,6 +151,41 @@ func previousDescriptionMentions(payload map[string]any) map[string]bool {
 	return prev
 }
 
+// isAgentHandoffComment reports whether an agent-authored comment hands work
+// to another agent. That mention already triggers the receiving agent's run,
+// so the comment is addressed to that agent rather than to the issue's human
+// watchers. Fanning it out as new_comment would notify the creator that the
+// work "entered review" in addition to the review-result message that follows.
+func isAgentHandoffComment(authorType string, mentions []mention) bool {
+	if authorType != "agent" {
+		return false
+	}
+	for _, m := range mentions {
+		if m.Type == "agent" {
+			return true
+		}
+	}
+	return false
+}
+
+// issueHasSourceChat reports whether the issue resolves to a source chat
+// session. Handoff comments only replace the inbox notification when the
+// review result can actually be delivered back to that chat; otherwise the
+// existing issue/inbox path stays in place.
+func issueHasSourceChat(ctx context.Context, queries *db.Queries, issueID string) bool {
+	issue, err := queries.GetIssue(ctx, parseUUID(issueID))
+	if err != nil {
+		slog.Error("handoff notification: load issue failed", "issue_id", issueID, "error", err)
+		return false
+	}
+	session, err := service.ResolveIssueChatSession(ctx, queries, issue)
+	if err != nil {
+		slog.Warn("handoff notification: resolve source chat failed", "issue_id", issueID, "error", err)
+		return false
+	}
+	return session != nil
+}
+
 // parentBubbleNotifTypes is the allowlist of inbox notification types that
 // bubble up from a sub-issue to subscribers of its parent. Other event types
 // only notify subscribers of the sub-issue itself, to keep parent watchers'
@@ -78,15 +209,16 @@ var parentBubbleNotifTypes = map[string]bool{
 // status changes on, and as the comment explaining the blocker, which always
 // arrives.
 var delegatedAlwaysNotifTypes = map[string]bool{
-	"mentioned":   true,
-	"new_comment": true,
-	"task_failed": true,
+	"mentioned":     true,
+	"new_comment":   true,
+	"task_failed":   true,
+	"agent_blocked": true,
 }
 
 // issueStatusIsHandoff reports whether ARRIVING on this status hands the issue
-// back to a human. It is the one predicate behind both the delegated-subscriber
-// tier and the stale task_failed dismissal, which used to be two hand-kept
-// allowlists that drifted apart (MUL-7379).
+// back to a human. It decides when a stale task_failed notice is retired;
+// delegated delivery no longer depends on it, because the final comment now
+// carries the result and the status transition itself is suppressed.
 //
 // It decides on LIFECYCLE plus one exact key, the split MUL-7364 established:
 //
@@ -159,6 +291,24 @@ func deliverDelegated(notifType string, statusIsHandoff bool) bool {
 		return false
 	}
 	return statusIsHandoff
+}
+
+// deliverToSubscriber reports whether a subscriber row should receive this
+// notification type. Direct subscriptions (creator / assignee / commenter /
+// mentioned / manual / autopilot) are unchanged — they opted in to this issue,
+// explicitly or by acting on it. The delegated tier only receives the events
+// listed in delegatedAlwaysNotifTypes.
+//
+// status_changed is intentionally not delivered to delegated subscribers: the
+// final comment is pushed as new_comment with its full body, so delivering the
+// status transition too would produce a duplicate notification for the same
+// result. The handoff status remains relevant for stale task_failed cleanup,
+// not for delegated delivery.
+func deliverToSubscriber(reason, notifType string) bool {
+	if reason != "delegated" {
+		return true
+	}
+	return delegatedAlwaysNotifTypes[notifType]
 }
 
 // deliverToBystander reports whether a bystander — a subscription in the
@@ -305,7 +455,7 @@ func issueNotification(
 			Severity:      severity,
 			IssueID:       parseUUID(issueID),
 			Title:         title,
-			Body:          util.StrToText(body),
+			Body:          util.StrToText(defaultNotificationBody(notifType, body, details)),
 			ActorType:     util.StrToText(e.ActorType),
 			ActorID:       optionalUUID(e.ActorID),
 			Details:       details,
@@ -615,21 +765,6 @@ func notifyIssueSubscribers(
 	notified := map[string]bool{}
 	tierSuppressed := map[string]bool{}
 
-	// Resolve the handoff question once for the whole subscriber list, rather
-	// than per row. A built-in key answers without a query, so the common path
-	// still performs no I/O. (MUL-7379)
-	//
-	// FAIL OPEN. A catalog read can only fail for a CUSTOM status, and the two
-	// outcomes are not symmetric: a spare inbox row costs one dismissal, while
-	// a dropped one silently strands the issue on a status whose whole purpose
-	// is to be waited on, with no other signal to the delegated subscriber.
-	statusIsHandoff, err := issueStatusIsHandoff(ctx, queries, parseUUID(workspaceID), issueStatus)
-	if err != nil {
-		slog.Warn("resolve issue status handoff for delegated delivery; delivering",
-			"issue_id", subscriberIssueID, "status", issueStatus, "error", err)
-		statusIsHandoff = true
-	}
-
 	subs, err := queries.ListIssueSubscribers(ctx, parseUUID(subscriberIssueID))
 	if err != nil {
 		slog.Error("failed to list subscribers for notification",
@@ -903,7 +1038,7 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 		if issue.Description != nil && *issue.Description != "" {
 			mentions := parseMentions(*issue.Description)
 			notifyMentionedMembers(bus, queries, e, mentions, issue.ID, issue.Title, issue.Status,
-				issue.Title, "", skip, emptyDetails)
+				issue.Title, "You were mentioned in the issue description.", skip, emptyDetails)
 		}
 
 		notifyDelegatedIssueCreated(ctx, queries, bus, issue, e, skip)
@@ -1006,10 +1141,13 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 				"from": prevStatus,
 				"to":   issue.Status,
 			})
-			notifySubscribers(ctx, queries, bus, issue.ID, issue.Status, e.WorkspaceID, e,
-				nil, "status_changed", "info",
-				issue.Title, "",
-				statusDetails)
+			suppressStatus, _ := payload["suppress_status_notification"].(bool)
+			if !suppressStatus {
+				notifySubscribers(ctx, queries, bus, issue.ID, issue.Status, e.WorkspaceID, e,
+					nil, "status_changed", "info",
+					issue.Title, "",
+					statusDetails)
+			}
 
 			// When the issue progresses past the failure, retire any stale
 			// task_failed inbox rows so the inbox reflects the current state of
@@ -1116,7 +1254,7 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 					}
 				}
 				notifyMentionedMembers(bus, queries, e, added, issue.ID, issue.Title, issue.Status,
-					issue.Title, "", skip, emptyDetails)
+					issue.Title, "You were mentioned in the issue description.", skip, emptyDetails)
 			}
 		}
 
@@ -1180,14 +1318,14 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 			})
 		}
 
-		// Mentions first: a member who gets a `mentioned` row for this comment
-		// does not also get its `new_comment`, so one comment is one
-		// notification. A member who muted mentions still gets the comment.
+		// A mentioned member gets the mention notification, not a second
+		// new_comment notification for the same comment. Create mentions first
+		// so the subscriber pass can exclude exactly those recipients.
 		mentions := parseMentions(commentContent)
-		mentioned := map[string]bool{}
+		mentionRecipients := map[string]bool{}
 		if len(mentions) > 0 {
 			skip := map[string]bool{e.ActorID: true}
-			mentioned = notifyMentionedMembers(bus, queries, e, mentions, issueID, issueTitle, issueStatus,
+			mentionRecipients = notifyMentionedMembers(bus, queries, e, mentions, issueID, issueTitle, issueStatus,
 				issueTitle, commentContent, skip, commentDetails)
 		}
 
@@ -1196,8 +1334,16 @@ func registerNotificationListeners(bus *events.Bus, queries *db.Queries) {
 			newCommentDetails = withDetail(commentDetails, inbox.SquadHandoffDetail, "true")
 		}
 
+		if isAgentHandoffComment(authorType, mentions) && issueHasSourceChat(ctx, queries, issueID) {
+			return
+		}
+
+		exclude := map[string]bool{e.ActorID: true}
+		for id := range mentionRecipients {
+			exclude[id] = true
+		}
 		notifySubscribers(ctx, queries, bus, issueID, issueStatus, e.WorkspaceID, e,
-			mentioned, "new_comment", "info",
+			exclude, "new_comment", "info",
 			issueTitle, commentContent,
 			newCommentDetails)
 

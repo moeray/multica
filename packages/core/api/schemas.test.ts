@@ -29,6 +29,7 @@ import {
   DashboardUsageByAgentListSchema,
   DashboardUsageDailyListSchema,
   ChatDraftRestoresResponseSchema,
+  ChatMessageSchema,
   ChatPendingTaskSchema,
   ChatSessionListSchema,
   ChatSessionSchema,
@@ -71,6 +72,8 @@ import {
   PluginPreviewSchema,
   EMPTY_PLUGIN_INSTALLATION_LIST,
   EMPTY_PLUGIN_PREVIEW,
+  LarkInboxSettingsResponseSchema,
+  EMPTY_LARK_INBOX_SETTINGS,
 } from "./schemas";
 import { IssueViewSchema, IssueViewListSchema, SidebarProjectPrefsDocSchema } from "./schemas";
 import type { SidebarIssueAssignee } from "../issues/stores/sidebar-tree-store";
@@ -162,14 +165,18 @@ describe("ChatSessionSchema", () => {
       ...baseSession,
       channel_source: {
         channel_type: "slack",
+        chat_type: "group",
         installation_id: "installation-1",
+        channel_chat_id: "C123:thread",
         route_revision: 3,
       },
       is_current_channel_route: false,
     });
     expect(parsed.channel_source).toEqual({
       channel_type: "slack",
+      chat_type: "group",
       installation_id: "installation-1",
+      channel_chat_id: "C123:thread",
       route_revision: 3,
     });
     expect(parsed.is_current_channel_route).toBe(false);
@@ -188,6 +195,35 @@ describe("ChatSessionSchema", () => {
     expect(parseWithFallback({ id: 42 }, ChatSessionSchema, EMPTY_CHAT_SESSION, {
       endpoint: "GET /api/chat/sessions/:id",
     })).toEqual(EMPTY_CHAT_SESSION);
+  });
+
+  it("keeps channel origin for a Chat whose binding row is gone", () => {
+    // MP-70: the ingested-message provenance survives binding deletion, so a
+    // Chat with no channel_source must still report where it came from.
+    const parsed = ChatSessionSchema.parse({ ...baseSession, channel_origin: true });
+    expect(parsed.channel_origin).toBe(true);
+    expect(parsed.channel_source).toBeUndefined();
+
+    const malformed = ChatSessionSchema.parse({ ...baseSession, channel_origin: "yes" });
+    expect(malformed.channel_origin).toBeUndefined();
+    expect(malformed.id).toBe("chat-1");
+  });
+
+  it("keeps channel metadata compatible with older servers", () => {
+    const parsed = ChatSessionSchema.parse({
+      ...baseSession,
+      channel_source: {
+        channel_type: "feishu",
+        installation_id: "installation-1",
+        route_revision: 2,
+      },
+    });
+
+    expect(parsed.channel_source).toEqual({
+      channel_type: "feishu",
+      installation_id: "installation-1",
+      route_revision: 2,
+    });
   });
 
   it("drops one malformed list item without hiding the other Chats", () => {
@@ -210,6 +246,32 @@ describe("ChatSessionSchema", () => {
     expect(parsed[1]?.last_message?.message_kind).toBe("onboarding_opening");
   });
 });
+
+describe("ChatMessageSchema", () => {
+  it("preserves review_result metadata and degrades unknown kinds", () => {
+    const parsed = ChatMessageSchema.parse({
+      id: "message-1",
+      chat_session_id: "chat-1",
+      role: "assistant",
+      content: "Review passed",
+      task_id: null,
+      created_at: "2026-10-23T00:00:00Z",
+      message_kind: "review_result",
+      actor_agent_id: "reviewer-1",
+      review_passed: true,
+    });
+    expect(parsed.message_kind).toBe("review_result");
+    expect(parsed.actor_agent_id).toBe("reviewer-1");
+    expect(parsed.review_passed).toBe(true);
+
+    const unknown = ChatMessageSchema.parse({
+      ...parsed,
+      message_kind: "future_kind",
+    });
+    expect(unknown.message_kind).toBe("message");
+  });
+});
+
 describe("IssueSchema (via ListIssuesResponseSchema)", () => {
   it("keeps older and malformed blocker projections from breaking an issue list", () => {
     for (const fields of [{}, { blocked_count: "one", blocked_by: "bad" }, { blocked_count: -1, blocked_by: [{}] }]) {
@@ -2649,5 +2711,40 @@ describe("Issue requester compatibility", () => {
     expect(IssueSchema.parse({ ...baseIssue, requester_id: null }).requester_id).toBeNull();
     expect(IssueSchema.parse({ ...baseIssue, requester_id: "member" }).requester_id).toBe("member");
     expect(IssueSchema.parse({ ...baseIssue, requester_id: 42 }).requester_id).toBeUndefined();
+    });
+  });
+
+describe("LarkInboxSettingsResponseSchema", () => {
+  it("keeps a valid explicit destination and degrades malformed collections", () => {
+    const parsed = LarkInboxSettingsResponseSchema.parse({
+      configured: true,
+      install_supported: true,
+      destination: {
+        id: "destination-1",
+        installation_id: "installation-1",
+        channel_user_id: "ou_1",
+        status: "active",
+        kind: "agent",
+        bot_open_id: "bot_1",
+        region: "feishu",
+        created_at: "2026-10-21T00:00:00Z",
+        updated_at: "2026-10-21T00:00:00Z",
+      },
+      targets: [{ installation_id: "installation-1", bot_open_id: "bot_1" }],
+      deliveries: "not-an-array",
+    });
+    expect(parsed.destination?.status).toBe("active");
+    expect(parsed.targets).toHaveLength(1);
+    expect(parsed.deliveries).toEqual([]);
+  });
+
+  it("falls back to the no-destination shape when the response is unparseable", () => {
+    const parsed = parseWithFallback(
+      { configured: "yes", targets: "nope" },
+      LarkInboxSettingsResponseSchema,
+      EMPTY_LARK_INBOX_SETTINGS,
+      { endpoint: "GET /api/workspaces/:id/lark/inbox" },
+    );
+    expect(parsed).toEqual(EMPTY_LARK_INBOX_SETTINGS);
   });
 });

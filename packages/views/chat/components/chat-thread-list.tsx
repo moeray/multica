@@ -53,6 +53,7 @@ import { removeChatMessageFromCaches } from "@multica/core/realtime";
 import { useLocale, useT } from "../../i18n";
 import { SessionHistoryList } from "./session-history-list";
 import { SessionRenameInput } from "./session-rename-input";
+import { ChatChannelBadge } from "./chat-channel-badge";
 
 const apiLogger = createLogger("chat.api");
 
@@ -153,6 +154,10 @@ export function ChatThreadList({
 
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const [confirmingStopId, setConfirmingStopId] = useState<string | null>(null);
+  // Archiving a Chat that currently receives channel messages retires that
+  // route, so it gets the same inline confirm stop/delete use instead of firing
+  // straight from a hover (MP-70). Web-only chats keep the unconfirmed path.
+  const [confirmingArchiveId, setConfirmingArchiveId] = useState<string | null>(null);
   const [stoppingTaskId, setStoppingTaskId] = useState<string | null>(null);
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const updateSession = useUpdateChatSession();
@@ -284,7 +289,13 @@ export function ChatThreadList({
                 key: "archive",
                 icon: <Archive className="size-3.5" />,
                 label: t(($) => $.list.archive),
-                onSelect: () => onArchive(session),
+                onSelect: () => {
+                  if (session.is_current_channel_route === true) {
+                    setConfirmingArchiveId(session.id);
+                    return;
+                  }
+                  onArchive(session);
+                },
               },
         ];
 
@@ -339,7 +350,8 @@ export function ChatThreadList({
     const unread = isCurrent ? 0 : (session.unread_count ?? 0);
     const isConfirmingDelete = confirmingDeleteId === session.id;
     const isConfirmingStop = confirmingStopId === session.id && !!pendingTask;
-    const isConfirmingAction = isConfirmingDelete || isConfirmingStop;
+    const isConfirmingArchive = confirmingArchiveId === session.id;
+    const isConfirmingAction = isConfirmingDelete || isConfirmingStop || isConfirmingArchive;
     const isRenaming = renamingId === session.id;
     const titleText = session.title?.trim() || t(($) => $.window.untitled);
     const last = session.last_message ?? null;
@@ -492,6 +504,7 @@ export function ChatThreadList({
                 {titleText}
               </span>
             )}
+            <ChatChannelBadge session={session} className="max-w-[55%]" />
             <span className="ml-auto shrink-0 text-micro text-muted-foreground">{timeText}</span>
           </div>
 
@@ -509,6 +522,18 @@ export function ChatThreadList({
                   pending={deleteSession.isPending}
                   onCancel={() => setConfirmingDeleteId(null)}
                   onConfirm={() => handleConfirmDelete(session)}
+                />
+              ) : isConfirmingArchive ? (
+                <ConfirmRow
+                  label={t(($) => $.channel.archive_binding.title)}
+                  cancelText={t(($) => $.channel.archive_binding.cancel)}
+                  confirmText={t(($) => $.channel.archive_binding.confirm)}
+                  pending={false}
+                  onCancel={() => setConfirmingArchiveId(null)}
+                  onConfirm={() => {
+                    setConfirmingArchiveId(null);
+                    onArchive(session);
+                  }}
                 />
               ) : isConfirmingStop && pendingTask ? (
                 <ConfirmRow

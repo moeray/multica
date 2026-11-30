@@ -502,7 +502,7 @@ type AgentTaskResponse struct {
 	// WorkDir directly; newer UIs should prefer RelativeWorkDir.
 	RelativeWorkDir string `json:"relative_work_dir,omitempty"`
 	// DurableWorkDir is the daemon-confirmed directory that remains usable
-	// after a disposable task worktree has been finalized and removed. It is a
+	// after a disposable task worktree has been finalized. It is a
 	// point-in-time task snapshot and does not follow later resource edits.
 	DurableWorkDir string `json:"durable_work_dir,omitempty"`
 	// RelativeDurableWorkDir is the privacy-safe display form. The absolute
@@ -513,7 +513,14 @@ type AgentTaskResponse struct {
 	// verbatim: it is a ref inside the user's own repo, not a filesystem path.
 	// Populated on both terminal paths — a failed run can still have committed
 	// partial work, and that is when the pointer matters most.
-	BranchName            string                 `json:"branch_name,omitempty"`
+	BranchName string `json:"branch_name,omitempty"`
+	// CleanupWarning is set when the run completed and delivered its work but
+	// the disposable task worktree could not be fully removed. It is a
+	// warning, not a failure.
+	CleanupWarning string `json:"cleanup_warning,omitempty"`
+	// CompletionOutcome distinguishes a plain completion from one that
+	// delivered successfully but left worktree cleanup residue.
+	CompletionOutcome     string                 `json:"completion_outcome,omitempty"`
 	TriggerCommentID      *string                `json:"trigger_comment_id,omitempty"`    // comment that triggered this task
 	CoalescedCommentIDs   []string               `json:"coalesced_comment_ids,omitempty"` // MUL-4195: earlier comments folded into this run when it had not yet started, so a single run still covers every deliberate comment; trigger_comment_id is the newest. Surfaced so the UI can show which comments a run covered. omitempty so old clients ignore it
 	CoalescedComments     []CoalescedCommentData `json:"coalesced_comments,omitempty"`    // MUL-4195: full detail (thread_id/author/created_at/content) of the folded comments, so the daemon prompt can address each without assuming they share the triggering thread. omitempty so old clients ignore it
@@ -572,12 +579,14 @@ type AgentTaskResponse struct {
 	ChatSkillMessage         *string              `json:"chat_skill_message,omitempty"`          // verified member-authored input eligible for explicit skill selection
 	ChatResumeMessage        *string              `json:"chat_resume_message,omitempty"`         // excludes guidance already delivered to the resumed session
 	ChatMessageAttachments   []ChatAttachmentMeta `json:"chat_message_attachments,omitempty"`    // attachments on the user message — agent calls `multica attachment download <id>` per entry
+	ChatContextMessages      []ChatContextMessage `json:"chat_context_messages,omitempty"`       // server-authored messages stamped for this turn (review results); rendered in the per-turn prompt, never in the cached brief
 	ChatIntro                bool                 `json:"chat_intro,omitempty"`                  // legacy compatibility for historical is_agent_intro sessions; new agent creation no longer creates these chats
 	AutopilotRunID           string               `json:"autopilot_run_id,omitempty"`            // non-empty for autopilot-spawned tasks
 	AutopilotID              string               `json:"autopilot_id,omitempty"`                // autopilot that spawned this task
 	AutopilotTitle           string               `json:"autopilot_title,omitempty"`             // autopilot title used as task context
 	AutopilotDescription     string               `json:"autopilot_description,omitempty"`       // autopilot description used as task prompt
 	AutopilotSource          string               `json:"autopilot_source,omitempty"`            // manual, schedule, webhook, or api
+	AutopilotExecutionMode   string               `json:"autopilot_execution_mode,omitempty"`    // create_issue, run_only, or message
 	AutopilotTriggerPayload  json.RawMessage      `json:"autopilot_trigger_payload,omitempty"`   // optional trigger payload for webhook/api runs
 	DocID                    string               `json:"doc_id,omitempty"`                      // doc discussion runs (MUL-9933): the doc
 	DocThreadID              string               `json:"doc_thread_id,omitempty"`               // the discussion's first comment
@@ -804,6 +813,18 @@ type ChatAttachmentMeta struct {
 	ContentType string `json:"content_type,omitempty"`
 }
 
+// ChatContextMessage is one server-authored message this turn must read even
+// though no turn produced it (a review result mirrored back into the chat).
+// Shipped on the claim so the prompt can render it structurally; the daemon
+// never has to fetch the transcript itself (MP-68).
+type ChatContextMessage struct {
+	ID           string `json:"id"`
+	MessageKind  string `json:"message_kind,omitempty"`
+	ReviewPassed *bool  `json:"review_passed,omitempty"`
+	Content      string `json:"content"`
+	CreatedAt    string `json:"created_at,omitempty"`
+}
+
 // CoalescedCommentData carries the full detail of a comment that was folded
 // into a not-yet-started run (MUL-4195) so the daemon can embed it directly in
 // the prompt. The earlier merge path only shipped comment IDs plus a
@@ -914,6 +935,20 @@ func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {
 	if t.Result != nil {
 		json.Unmarshal(t.Result, &result)
 	}
+	var completion struct {
+		CleanupWarning string `json:"cleanup_warning"`
+	}
+	if t.Result != nil {
+		_ = json.Unmarshal(t.Result, &completion)
+	}
+	cleanupWarning := strings.TrimSpace(completion.CleanupWarning)
+	completionOutcome := ""
+	if t.Status == "completed" {
+		completionOutcome = "completed"
+		if cleanupWarning != "" {
+			completionOutcome = "completed_with_cleanup_warning"
+		}
+	}
 	failureReason := ""
 	if t.FailureReason.Valid {
 		failureReason = t.FailureReason.String
@@ -958,6 +993,8 @@ func taskToResponse(t db.AgentTaskQueue, workspaceID string) AgentTaskResponse {
 		Error:                  textToPtr(t.Error),
 		FailureReason:          failureReason,
 		BranchName:             branchName,
+		CleanupWarning:         cleanupWarning,
+		CompletionOutcome:      completionOutcome,
 		Attempt:                t.Attempt,
 		MaxAttempts:            t.MaxAttempts,
 		ParentTaskID:           uuidToPtr(t.ParentTaskID),

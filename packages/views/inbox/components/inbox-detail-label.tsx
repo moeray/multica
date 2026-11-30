@@ -42,6 +42,7 @@ export function useTypeLabels(): Record<InboxItemType, string> {
     autopilot_paused: t(($) => $.types.autopilot_paused),
     autopilot_quota_exceeded: t(($) => $.types.autopilot_quota_exceeded),
     app_tool_calls_quota_exceeded: t(($) => $.types.app_tool_calls_quota_exceeded),
+    agent_message: t(($) => $.types.agent_message),
     children_done: t(($) => $.types.children_done),
     blockers_done: t(($) => $.types.blockers_done),
     project_owner_joined: t(($) => $.types.project_owner_joined),

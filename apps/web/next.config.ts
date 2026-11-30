@@ -62,6 +62,11 @@ const nextConfig: NextConfig = {
       { pathname: "/usecases/**", search: "" },
     ],
   },
+  experimental: {
+    // Attachment downloads stream through the Next proxy. The default 30s
+    // proxy timeout is far too short for multi-gigabyte files.
+    proxyTimeout: 60 * 60 * 1000,
+  },
   async rewrites() {
     return {
       // Run before file-system routes so /docs isn't shadowed by the

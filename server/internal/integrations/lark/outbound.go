@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -151,6 +152,7 @@ type PatcherQueries interface {
 	GetChatSession(ctx context.Context, id pgtype.UUID) (db.ChatSession, error)
 	GetAgent(ctx context.Context, id pgtype.UUID) (db.Agent, error)
 	GetLarkInstallation(ctx context.Context, id pgtype.UUID) (Installation, error)
+	GetWorkspace(ctx context.Context, id pgtype.UUID) (db.Workspace, error)
 	GetLarkChatSessionBindingBySession(ctx context.Context, chatSessionID pgtype.UUID) (ChatSessionBinding, error)
 	GetLarkOutboundCardByTask(ctx context.Context, taskID pgtype.UUID) (OutboundCardMessage, error)
 	CreateLarkOutboundCardMessage(ctx context.Context, arg CreateOutboundCardMessageParams) (OutboundCardMessage, error)
@@ -162,6 +164,15 @@ type PatcherQueries interface {
 	// one seam where the narrow interface would cost a hand-written
 	// adapter for no gain. See outbound_media.go for the caller.
 	ListAttachmentsByChatMessage(ctx context.Context, arg db.ListAttachmentsByChatMessageParams) ([]db.Attachment, error)
+	GetInboxLarkDestination(ctx context.Context, workspaceID, memberID pgtype.UUID) (db.InboxLarkDestination, error)
+	FindChannelBindingForMemberOnInstallation(ctx context.Context, workspaceID, memberID, installationID pgtype.UUID) (db.ChannelUserBinding, error)
+	CreateInboxLarkDelivery(ctx context.Context, arg db.CreateInboxLarkDeliveryParams) (db.InboxLarkDelivery, error)
+	ClaimNextInboxLarkDelivery(ctx context.Context, claimToken pgtype.UUID) (db.InboxLarkDelivery, error)
+	MarkInboxLarkDeliveryDelivered(ctx context.Context, id, claimToken pgtype.UUID) (int64, error)
+	RetryInboxLarkDelivery(ctx context.Context, id, claimToken pgtype.UUID, nextAttemptAt pgtype.Timestamptz, lastError string) (int64, error)
+	FailInboxLarkDelivery(ctx context.Context, id, claimToken pgtype.UUID, lastError string) (int64, error)
+	CancelInboxLarkDelivery(ctx context.Context, id, claimToken pgtype.UUID, reason string) (int64, error)
+	RecoverStaleInboxLarkDeliveries(ctx context.Context) (int64, error)
 }
 
 // CredentialsResolver decrypts an installation's app_secret for the
@@ -182,6 +193,10 @@ type PatcherConfig struct {
 	Renderer Renderer
 	Now      func() time.Time
 	Logger   *slog.Logger
+	// AppURL is the user-facing Multica web app host (MULTICA_APP_URL,
+	// falling back to FRONTEND_ORIGIN). Inbox pushes use it to build the
+	// deep link; when empty the notification is sent without a link.
+	AppURL string
 }
 
 func (c PatcherConfig) withDefaults() PatcherConfig {
@@ -194,6 +209,7 @@ func (c PatcherConfig) withDefaults() PatcherConfig {
 	if c.Logger == nil {
 		c.Logger = slog.Default()
 	}
+	c.AppURL = strings.TrimRight(strings.TrimSpace(c.AppURL), "/")
 	return c
 }
 
@@ -241,6 +257,7 @@ type Patcher struct {
 	mediaBudget time.Duration
 	spawn       func(func())
 	cfg         PatcherConfig
+	inboxWake       chan struct{}
 }
 
 // NewPatcher constructs a Patcher bound to its dependencies. The
@@ -257,6 +274,7 @@ func NewPatcher(queries PatcherQueries, credentials CredentialsResolver, client 
 		mediaSlots:     make(chan struct{}, maxConcurrentAttachmentDeliveries),
 		mediaBudget:    attachmentBudget,
 		spawn:          func(f func()) { go f() },
+		inboxWake:   make(chan struct{}, 1),
 	}
 	// A type assertion rather than a fifth constructor argument: the
 	// media methods are an optional capability of the transport, and
@@ -287,6 +305,7 @@ func (p *Patcher) Register(bus *events.Bus) {
 	bus.Subscribe(protocol.EventTaskFailed, p.handleEvent)
 	bus.Subscribe(protocol.EventChatDone, p.handleEvent)
 	bus.Subscribe(protocol.EventTaskCancelled, p.handleEvent)
+	bus.Subscribe(protocol.EventInboxNew, p.handleInboxNew)
 }
 
 func (p *Patcher) handleEvent(e events.Event) {
@@ -362,7 +381,14 @@ func (p *Patcher) processEvent(ctx context.Context, e events.Event) error {
 		return fmt.Errorf("classify task input origin: %w", err)
 	}
 	if !deliver {
-		return nil
+		// A message-mode autopilot task intentionally starts from a hidden
+		// server-authored kickoff, not a channel-ingested input batch. Its
+		// delivery snapshot is the explicit signal that the reply belongs in
+		// the bound conversation. Every other chat task without channel input
+		// stays private to Multica.
+		if !task.AutopilotRunID.Valid {
+			return nil
+		}
 	}
 
 	inst, err := p.queries.GetLarkInstallation(ctx, binding.InstallationID)

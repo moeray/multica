@@ -26,7 +26,8 @@
   },
   "execution_mode": {
     "create_issue": "Create issue",
-    "run_only": "Run only"
+    "run_only": "Run only",
+    "message": "Message"
   },
   "relative_date": {
     "today": "Today",
@@ -395,6 +396,10 @@
       "run_only": {
         "label": "Run only",
         "description": "Silent run, no issue created"
+      },
+      "message": {
+        "label": "Message",
+        "description": "Send each run's result into the agent's chat"
       }
     },
     "event_filter_condition_all": "And payload matches all conditions"

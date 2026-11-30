@@ -1524,10 +1524,18 @@ func (s *TaskService) EnqueueTaskForSquadLeaderWithHandoff(ctx context.Context, 
 }
 
 func (s *TaskService) enqueueMentionTask(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID, isLeader bool, squadID pgtype.UUID, forceFreshSession bool, handoffNote string, actorUserID pgtype.UUID, rerunOfTaskID pgtype.UUID, origin RunOrigin) (db.AgentTaskQueue, error) {
-	return s.enqueueMentionTaskWithCommentPlan(ctx, issue, agentID, triggerCommentID, nil, isLeader, squadID, forceFreshSession, handoffNote, actorUserID, rerunOfTaskID, origin, false, false)
+	return s.enqueueMentionTaskWithCommentPlan(ctx, issue, agentID, triggerCommentID, nil, isLeader, squadID, forceFreshSession, handoffNote, actorUserID, rerunOfTaskID, origin, false, false, "")
 }
 
-func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID, coalescedCommentIDs []pgtype.UUID, isLeader bool, squadID pgtype.UUID, forceFreshSession bool, handoffNote string, actorUserID pgtype.UUID, rerunOfTaskID pgtype.UUID, origin RunOrigin, freshRerun, workflowHandoff bool) (db.AgentTaskQueue, error) {
+// EnqueueMentionTaskForReview is the review-request creator used by
+// TaskService.RequestReview. The caller has already derived reviewKey from the
+// issue's current round; the row is inserted with that key so every trigger
+// source contends on the same partial unique index.
+func (s *TaskService) EnqueueMentionTaskForReview(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID, origin RunOrigin, reviewKey string) (db.AgentTaskQueue, error) {
+	return s.enqueueMentionTaskWithCommentPlan(ctx, issue, agentID, triggerCommentID, nil, false, pgtype.UUID{}, false, "", pgtype.UUID{}, pgtype.UUID{}, origin, false, false, reviewKey)
+}
+
+func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID, coalescedCommentIDs []pgtype.UUID, isLeader bool, squadID pgtype.UUID, forceFreshSession bool, handoffNote string, actorUserID pgtype.UUID, rerunOfTaskID pgtype.UUID, origin RunOrigin, freshRerun, workflowHandoff bool, dedupeKey string) (db.AgentTaskQueue, error) {
 	if err := guardIssueNotInTriage(ctx, s.Queries, issue.ID, origin); err != nil {
 		return db.AgentTaskQueue{}, err
 	}
@@ -1592,6 +1600,9 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, iss
 		// Stamp the reviewed head so dedup can distinguish this run's target
 		// from a later request against a new HEAD (TEN-356).
 		HeadSha: headShaText(s.ResolveIssueReviewSHA(ctx, issue.ID)),
+		// Review requests share one idempotency key per (issue, reviewer,
+		// round); ordinary mentions leave it NULL.
+		DedupeKey: pgtype.Text{String: dedupeKey, Valid: dedupeKey != ""},
 	}
 	var task db.AgentTaskQueue
 	if workflowHandoff {
@@ -1610,6 +1621,15 @@ func (s *TaskService) enqueueMentionTaskWithCommentPlan(ctx context.Context, iss
 		if errors.Is(err, ErrDuplicatePendingTask) || isDuplicatePendingTaskErr(err) {
 			slog.Debug("mention task enqueue coalesced: pending task already exists", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID))
 			return db.AgentTaskQueue{}, ErrDuplicatePendingTask
+		}
+		if dedupeKey != "" && isReviewDedupeKeyConflict(err) {
+			// Let RequestReview resolve the task that won the round key.
+			return db.AgentTaskQueue{}, err
+		}
+		// A fenced insert (workspace torn down) returns no row. Keep the raw
+		// sentinel so RequestReview can verify no winner exists and fail.
+		if dedupeKey != "" && errors.Is(err, pgx.ErrNoRows) {
+			return db.AgentTaskQueue{}, err
 		}
 		slog.Error("mention task enqueue failed", "issue_id", util.UUIDToString(issue.ID), "agent_id", util.UUIDToString(agentID), "error", err)
 		return db.AgentTaskQueue{}, fmt.Errorf("create task: %w", err)
@@ -2159,7 +2179,21 @@ func (s *TaskService) enqueueChatTaskTx(
 		return db.AgentTaskQueue{}, ErrChatTaskAgentNoRuntime
 	}
 
-	binding, bindingErr := qtx.LockChannelChatSessionBindingForContext(ctx, chatSession.ID)
+	var (
+		binding    db.ChannelChatSessionBinding
+		bindingErr error
+	)
+	if expectedBindingID.Valid {
+		// The debounced flush carries the route that produced its sealed input.
+		// That route may already be retired by /new or an explicit binding
+		// switch; lock it by id instead of only looking for the new active row.
+		binding, bindingErr = qtx.LockChannelChatSessionBindingForTask(ctx, db.LockChannelChatSessionBindingForTaskParams{
+			ChatSessionID: chatSession.ID,
+			BindingID:     expectedBindingID,
+		})
+	} else {
+		binding, bindingErr = qtx.LockChannelChatSessionBindingForContext(ctx, chatSession.ID)
+	}
 	if bindingErr != nil && !errors.Is(bindingErr, pgx.ErrNoRows) {
 		return db.AgentTaskQueue{}, fmt.Errorf("lock channel chat binding: %w", bindingErr)
 	}
@@ -2239,7 +2273,7 @@ func (s *TaskService) enqueueChatTaskTx(
 		if _, err := qtx.CreateChannelTaskDeliveryFromSession(
 			ctx, db.CreateChannelTaskDeliveryFromSessionParams{
 				TaskID: task.ID, ChatSessionID: chatSession.ID,
-				ContextRevision: contextRevision,
+				BindingID: binding.ID, ContextRevision: contextRevision,
 			},
 		); err != nil {
 			return db.AgentTaskQueue{}, fmt.Errorf("snapshot channel task delivery: %w", err)
@@ -2256,6 +2290,18 @@ func (s *TaskService) enqueueChatTaskTx(
 		},
 	); err != nil {
 		return db.AgentTaskQueue{}, fmt.Errorf("seal channel chat task input: %w", err)
+	}
+	// Server-authored mirror messages (review results) have no producing turn,
+	// so task_id cannot carry them into the resume context. Stamp them for THIS
+	// turn in the same transaction that creates the task, next to the input
+	// seal above, so the turn either exists with its injected context or not at
+	// all (MP-68).
+	if err := qtx.LinkPendingAgentChatMessagesToTask(
+		ctx, db.LinkPendingAgentChatMessagesToTaskParams{
+			TaskID: task.ID, ChatSessionID: chatSession.ID,
+		},
+	); err != nil {
+		return db.AgentTaskQueue{}, fmt.Errorf("link pending agent chat messages to task: %w", err)
 	}
 	switch corrected, err := qtx.DeferChatTaskForSealedPendingMedia(ctx, task.ID); {
 	case err == nil:
@@ -2604,6 +2650,18 @@ func (s *TaskService) sendDirectChatMessage(
 			if err != nil {
 				return fmt.Errorf("stamp direct chat input owner: %w", err)
 			}
+		}
+		// Mirror messages already in the transcript (a review result written back
+		// into this chat) have no producing turn, so they reach the resuming
+		// session only through the turn they belong to. This send IS that turn:
+		// stamp them before the member's own row exists, so "before this turn"
+		// cannot be confused with "while it was running" (MP-68).
+		if err := qtx.LinkPendingAgentChatMessagesToTask(
+			ctx, db.LinkPendingAgentChatMessagesToTaskParams{
+				TaskID: task.ID, ChatSessionID: session.ID,
+			},
+		); err != nil {
+			return fmt.Errorf("link pending agent chat messages to task: %w", err)
 		}
 		out.Task = task
 
@@ -5262,7 +5320,12 @@ func (s *TaskService) writeChatCompletionOutcome(ctx context.Context, qtx *db.Qu
 		if err != nil {
 			return nil, fmt.Errorf("check onboarding kickoff input: %w", err)
 		}
-		if openingOnly.Bool {
+		if task.AutopilotRunID.Valid {
+			// Message-mode autopilot replies are ordinary assistant turns, but
+			// the kind lets clients fold/filter scheduled reports and lets the
+			// run's result point at the row.
+			params.MessageKind = pgtype.Text{String: protocol.ChatMessageKindAgentReport, Valid: true}
+		} else if openingOnly.Bool {
 			params.MessageKind = pgtype.Text{String: protocol.ChatMessageKindOnboardingOpening, Valid: true}
 		}
 	case pendingAttachments > 0:
@@ -5601,6 +5664,13 @@ func (s *TaskService) FailTaskWithTransition(ctx context.Context, taskID pgtype.
 						ChildTaskID: child.ID, ParentTaskID: taskID,
 					}); err != nil {
 						return fmt.Errorf("copy retry channel delivery: %w", err)
+					}
+					// The clone is the same turn retried, so it reads the same
+					// injected mirror messages (MP-68).
+					if err := qtx.InheritChatContextMessagesForRetryTask(ctx, db.InheritChatContextMessagesForRetryTaskParams{
+						ChildTaskID: child.ID, ParentTaskID: taskID,
+					}); err != nil {
+						return fmt.Errorf("inherit retry chat context messages: %w", err)
 					}
 					retried = &child
 				}
@@ -6125,6 +6195,13 @@ func (s *TaskService) MaybeRetryFailedTask(ctx context.Context, parent db.AgentT
 	}); err != nil {
 		return nil, fmt.Errorf("copy auto-retry channel delivery: %w", err)
 	}
+	// Same turn, retried: the clone reads the same mirror messages its parent
+	// was stamped with (MP-68).
+	if err := qtx.InheritChatContextMessagesForRetryTask(ctx, db.InheritChatContextMessagesForRetryTaskParams{
+		ChildTaskID: child.ID, ParentTaskID: parent.ID,
+	}); err != nil {
+		return nil, fmt.Errorf("inherit auto-retry chat context messages: %w", err)
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, fmt.Errorf("task auto-retry: commit: %w", err)
 	}
@@ -6256,6 +6333,7 @@ func (s *TaskService) RerunIssue(ctx context.Context, issueID pgtype.UUID, sourc
 		isLeader            bool
 		squadID             pgtype.UUID
 		coalescedCommentIDs []pgtype.UUID
+		sourceIsReviewTask  bool
 	)
 	if sourceTaskID.Valid {
 		sourceTask, err := s.Queries.GetAgentTask(ctx, sourceTaskID)
@@ -6278,6 +6356,7 @@ func (s *TaskService) RerunIssue(ctx context.Context, issueID pgtype.UUID, sourc
 		}
 		agentID = sourceTask.AgentID
 		isLeader = sourceTask.IsLeaderTask
+		sourceIsReviewTask = IsReviewTask(sourceTask)
 		// Carry the source task's squad provenance so a rerun of a leader
 		// task still injects the squad briefing at claim time (see migration
 		// 127 / daemon claim handler).
@@ -6340,6 +6419,25 @@ func (s *TaskService) RerunIssue(ctx context.Context, issueID pgtype.UUID, sourc
 		if !canInvoke(targetAgent) {
 			return nil, ErrRerunInvokeNotAllowed
 		}
+	}
+
+	// A manual re-review is the same review request as a mention or wakeup:
+	// one active task per (issue, reviewer, round). Repeating it while the
+	// round is already active returns that run instead of queueing a sibling.
+	if reviewKey, ok := ReviewTaskKey(issue, agentID); ok && (sourceIsReviewTask || !sourceTaskID.Valid) {
+		if err := s.SupersedeStaleReviewTasks(ctx, issue.ID, agentID, reviewKey); err != nil {
+			// The new key cannot be protected by the unique index against an
+			// old generation that was not retired, so refuse the rerun rather
+			// than risk two active review tasks.
+			return nil, fmt.Errorf("supersede stale review tasks: %w", err)
+		}
+		result, err := s.RequestReview(ctx, issue, agentID, func(ctx context.Context, key string) (db.AgentTaskQueue, error) {
+			return s.enqueueRerunTaskWithDedupe(ctx, issue, agentID, triggerCommentID, coalescedCommentIDs, isLeader, squadID, actorUserID, sourceTaskID, rerunOrigin, fresh, key)
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &result.Task, nil
 	}
 
 	// Clear only the tasks that have not begun executing. Those are the rows the
@@ -6496,11 +6594,15 @@ func (s *TaskService) promoteNewestSurvivingComment(ctx context.Context, ids []p
 // the conversation, resume its session (MUL-4869). An explicit fresh rerun stamps
 // context.fresh_rerun in the same insert so claim cannot race ahead of that choice.
 func (s *TaskService) enqueueRerunTask(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID, coalescedCommentIDs []pgtype.UUID, isLeader bool, squadID pgtype.UUID, actorUserID pgtype.UUID, rerunOfTaskID pgtype.UUID, origin RunOrigin, fresh bool) (db.AgentTaskQueue, error) {
+	return s.enqueueRerunTaskWithDedupe(ctx, issue, agentID, triggerCommentID, coalescedCommentIDs, isLeader, squadID, actorUserID, rerunOfTaskID, origin, fresh, "")
+}
+
+func (s *TaskService) enqueueRerunTaskWithDedupe(ctx context.Context, issue db.Issue, agentID pgtype.UUID, triggerCommentID pgtype.UUID, coalescedCommentIDs []pgtype.UUID, isLeader bool, squadID pgtype.UUID, actorUserID pgtype.UUID, rerunOfTaskID pgtype.UUID, origin RunOrigin, fresh bool, dedupeKey string) (db.AgentTaskQueue, error) {
 	if issue.AssigneeType.String == "agent" && issue.AssigneeID.Valid &&
 		util.UUIDToString(issue.AssigneeID) == util.UUIDToString(agentID) {
 		return s.enqueueIssueTaskWithCommentPlan(ctx, issue, triggerCommentID, coalescedCommentIDs, true, "", actorUserID, rerunOfTaskID, pgtype.Timestamptz{}, origin, fresh)
 	}
-	return s.enqueueMentionTaskWithCommentPlan(ctx, issue, agentID, triggerCommentID, coalescedCommentIDs, isLeader, squadID, true, "", actorUserID, rerunOfTaskID, origin, fresh, false)
+	return s.enqueueMentionTaskWithCommentPlan(ctx, issue, agentID, triggerCommentID, coalescedCommentIDs, isLeader, squadID, true, "", actorUserID, rerunOfTaskID, origin, fresh, false, dedupeKey)
 }
 
 // The bulk terminal writes below are the sweeper, archive and daemon-recovery
@@ -8255,6 +8357,62 @@ func (s *TaskService) createAgentComment(ctx context.Context, issueID, agentID p
 	s.AutoUnresolveThreadOnReply(ctx, rootComment, util.UUIDToString(issue.WorkspaceID), "agent", util.UUIDToString(agentID), sourceTaskID)
 }
 
+// RecordWorktreeCleanupWarning leaves one system comment when a completed run
+// delivered its work but its disposable task worktree could not be fully
+// removed. The run is already completed, so this is best-effort: a failure to
+// write the note must not turn the terminal callback into an error.
+func (s *TaskService) RecordWorktreeCleanupWarning(ctx context.Context, task db.AgentTaskQueue, warning string) {
+	warning = strings.TrimSpace(warning)
+	if warning == "" || !task.IssueID.Valid {
+		return
+	}
+	issue, err := s.Queries.GetIssue(ctx, task.IssueID)
+	if err != nil {
+		slog.Warn("worktree cleanup warning: load issue failed",
+			"task_id", util.UUIDToString(task.ID),
+			"issue_id", util.UUIDToString(task.IssueID),
+			"error", err,
+		)
+		return
+	}
+	created, err := s.Queries.CreateComment(ctx, db.CreateCommentParams{
+		ID:           dbid.NewV7(),
+		IssueID:      issue.ID,
+		WorkspaceID:  issue.WorkspaceID,
+		AuthorType:   "system",
+		AuthorID:     pgtype.UUID{Valid: true},
+		Content:      "Delivered successfully, but the task worktree could not be fully cleaned up. The branch and commit are available; the remaining temporary files can be removed from the daemon host.",
+		Type:         "system",
+		ParentID:     task.TriggerCommentID,
+		SourceTaskID: task.ID,
+	})
+	if err != nil {
+		slog.Warn("worktree cleanup warning: create system comment failed",
+			"task_id", util.UUIDToString(task.ID),
+			"issue_id", util.UUIDToString(task.IssueID),
+			"error", err,
+		)
+		return
+	}
+	if s.Bus == nil {
+		return
+	}
+	comment := created.Comment()
+	fields := commentEventFields(comment)
+	fields["revision"] = comment.Revision
+	s.Bus.Publish(events.Event{
+		Type:        protocol.EventCommentCreated,
+		WorkspaceID: util.UUIDToString(issue.WorkspaceID),
+		ActorType:   "system",
+		Payload: map[string]any{
+			"comment":        fields,
+			"issue_title":    issue.Title,
+			"issue_status":   issue.Status,
+			"issue_revision": created.IssueRevision,
+		},
+	})
+}
+
 // AutoUnresolveThreadOnReply clears resolved_at on the thread root when a
 // reply lands in a resolved thread, and broadcasts comment:unresolved. Shared
 // between the user-facing Handler.CreateComment path and the agent-facing
@@ -8649,7 +8807,7 @@ func (s *TaskService) notifyQuickCreateCompleted(ctx context.Context, task db.Ag
 			Severity:      "info",
 			IssueID:       issue.ID,
 			Title:         issue.Title,
-			Body:          pgtype.Text{},
+			Body:          pgtype.Text{String: "Issue created from your quick-create request.", Valid: true},
 			ActorType:     pgtype.Text{String: "agent", Valid: true},
 			ActorID:       task.AgentID,
 			Details:       details,

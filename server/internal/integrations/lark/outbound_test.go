@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/multica-ai/multica/server/internal/events"
@@ -17,23 +18,31 @@ import (
 )
 
 type fakePatcherQueries struct {
-	mu                  sync.Mutex
-	task                db.AgentTaskQueue
-	taskErr             error
-	taskChannelIngested bool
-	binding             ChatSessionBinding
-	bindingErr          error
-	delivery            db.ChannelTaskDelivery
-	deliveryErr         error
-	installation        Installation
-	installationErr     error
-	agent               db.Agent
-	agentErr            error
-	card                OutboundCardMessage
-	cardErr             error
-	created             []CreateOutboundCardMessageParams
-	createReturn        OutboundCardMessage
-	statusUpdates       []UpdateOutboundCardStatusParams
+	mu                    sync.Mutex
+	task                  db.AgentTaskQueue
+	taskErr               error
+	taskChannelIngested   bool
+	binding               ChatSessionBinding
+	bindingErr            error
+	delivery              db.ChannelTaskDelivery
+	deliveryErr           error
+	installation          Installation
+	installationErr       error
+	memberBinding         db.ChannelUserBinding
+	memberBindingErr      error
+	agentMemberBinding    db.ChannelUserBinding
+	agentMemberBindingErr error
+	agentBindingCalls     int
+	workspace             db.Workspace
+	workspaceErr          error
+	installationGetIDs    []pgtype.UUID
+	agent                 db.Agent
+	agentErr              error
+	card                  OutboundCardMessage
+	cardErr               error
+	created               []CreateOutboundCardMessageParams
+	createReturn          OutboundCardMessage
+	statusUpdates         []UpdateOutboundCardStatusParams
 	// deliveriesByTask overrides the derived delivery row per task_id, so a
 	// test can give two concurrent runs different frozen trigger snapshots.
 	// Empty falls back to the binding-derived row below.
@@ -50,6 +59,13 @@ type fakePatcherQueries struct {
 	mediaLedger       map[string]db.ChannelReplyDelivery
 	mediaLedgerErr    error
 	mediaSession      *db.ChatSession
+
+	// Inbox destination + durable delivery outbox state.
+	inboxDestinations   map[string]db.InboxLarkDestination
+	inboxDestinationErr error
+	inboxDeliveries     map[string]*db.InboxLarkDelivery
+	inboxDeliveryOrder  []string
+	inboxNow            func() time.Time
 }
 
 // ListAttachmentsByChatMessage reads the fake's seeded rows. Unlike the
@@ -61,6 +77,195 @@ func (f *fakePatcherQueries) ListAttachmentsByChatMessage(_ context.Context, arg
 	defer f.mu.Unlock()
 	f.attachmentLookups = append(f.attachmentLookups, arg)
 	return f.attachments, f.attachmentsErr
+}
+
+func (f *fakePatcherQueries) inboxNowTime() time.Time {
+	if f.inboxNow != nil {
+		return f.inboxNow()
+	}
+	return time.Now()
+}
+
+func inboxMemberKey(workspaceID, memberID pgtype.UUID) string {
+	return uuidString(workspaceID) + "/" + uuidString(memberID)
+}
+
+func (f *fakePatcherQueries) GetInboxLarkDestination(_ context.Context, workspaceID, memberID pgtype.UUID) (db.InboxLarkDestination, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.inboxDestinationErr != nil {
+		return db.InboxLarkDestination{}, f.inboxDestinationErr
+	}
+	destination, ok := f.inboxDestinations[inboxMemberKey(workspaceID, memberID)]
+	if !ok {
+		return db.InboxLarkDestination{}, pgx.ErrNoRows
+	}
+	return destination, nil
+}
+
+func (f *fakePatcherQueries) FindChannelBindingForMemberOnInstallation(_ context.Context, workspaceID, memberID, installationID pgtype.UUID) (db.ChannelUserBinding, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	destination, ok := f.inboxDestinations[inboxMemberKey(workspaceID, memberID)]
+	if !ok || destination.InstallationID != installationID {
+		return db.ChannelUserBinding{}, pgx.ErrNoRows
+	}
+	return db.ChannelUserBinding{
+		WorkspaceID:    workspaceID,
+		MulticaUserID:  memberID,
+		InstallationID: installationID,
+		ChannelUserID:  destination.ChannelUserID,
+	}, nil
+}
+
+func (f *fakePatcherQueries) CreateInboxLarkDelivery(_ context.Context, arg db.CreateInboxLarkDeliveryParams) (db.InboxLarkDelivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.inboxDeliveries == nil {
+		f.inboxDeliveries = make(map[string]*db.InboxLarkDelivery)
+	}
+	if existing, ok := f.inboxDeliveries[arg.IdempotencyKey]; ok {
+		return *existing, nil
+	}
+	id, _ := uuid.NewRandom()
+	delivery := &db.InboxLarkDelivery{
+		ID:                pgtype.UUID{Bytes: [16]byte(id), Valid: true},
+		WorkspaceID:       arg.WorkspaceID,
+		InboxItemID:       arg.InboxItemID,
+		RecipientMemberID: arg.RecipientMemberID,
+		InstallationID:    arg.InstallationID,
+		ChannelUserID:     arg.ChannelUserID,
+		IdempotencyKey:    arg.IdempotencyKey,
+		Payload:           arg.Payload,
+		Status:            "pending",
+		NextAttemptAt:     pgtype.Timestamptz{Time: f.inboxNowTime(), Valid: true},
+		CreatedAt:         pgtype.Timestamptz{Time: f.inboxNowTime(), Valid: true},
+		UpdatedAt:         pgtype.Timestamptz{Time: f.inboxNowTime(), Valid: true},
+	}
+	f.inboxDeliveries[arg.IdempotencyKey] = delivery
+	f.inboxDeliveryOrder = append(f.inboxDeliveryOrder, arg.IdempotencyKey)
+	return *delivery, nil
+}
+
+func (f *fakePatcherQueries) ClaimNextInboxLarkDelivery(_ context.Context, claimToken pgtype.UUID) (db.InboxLarkDelivery, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := f.inboxNowTime()
+	for _, key := range f.inboxDeliveryOrder {
+		delivery := f.inboxDeliveries[key]
+		if delivery.Status != "pending" && delivery.Status != "retry" {
+			continue
+		}
+		if delivery.NextAttemptAt.Valid && delivery.NextAttemptAt.Time.After(now) {
+			continue
+		}
+		delivery.Status = "sending"
+		delivery.ClaimToken = claimToken
+		delivery.ClaimExpiresAt = pgtype.Timestamptz{Time: now.Add(2 * time.Minute), Valid: true}
+		delivery.Attempts++
+		delivery.UpdatedAt = pgtype.Timestamptz{Time: now, Valid: true}
+		return *delivery, nil
+	}
+	return db.InboxLarkDelivery{}, pgx.ErrNoRows
+}
+
+func (f *fakePatcherQueries) MarkInboxLarkDeliveryDelivered(_ context.Context, id, claimToken pgtype.UUID) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delivery := f.inboxDeliveryByID(id)
+	if delivery == nil || delivery.Status != "sending" || delivery.ClaimToken != claimToken {
+		return 0, nil
+	}
+	now := f.inboxNowTime()
+	delivery.Status = "delivered"
+	delivery.DeliveredAt = pgtype.Timestamptz{Time: now, Valid: true}
+	delivery.ClaimToken = pgtype.UUID{}
+	delivery.ClaimExpiresAt = pgtype.Timestamptz{}
+	delivery.LastError = pgtype.Text{}
+	delivery.UpdatedAt = pgtype.Timestamptz{Time: now, Valid: true}
+	return 1, nil
+}
+
+func (f *fakePatcherQueries) RetryInboxLarkDelivery(_ context.Context, id, claimToken pgtype.UUID, nextAttemptAt pgtype.Timestamptz, lastError string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delivery := f.inboxDeliveryByID(id)
+	if delivery == nil || delivery.Status != "sending" || delivery.ClaimToken != claimToken {
+		return 0, nil
+	}
+	delivery.Status = "retry"
+	delivery.NextAttemptAt = nextAttemptAt
+	delivery.LastError = pgtype.Text{String: lastError, Valid: true}
+	delivery.ClaimToken = pgtype.UUID{}
+	delivery.ClaimExpiresAt = pgtype.Timestamptz{}
+	delivery.UpdatedAt = pgtype.Timestamptz{Time: f.inboxNowTime(), Valid: true}
+	return 1, nil
+}
+
+func (f *fakePatcherQueries) FailInboxLarkDelivery(_ context.Context, id, claimToken pgtype.UUID, lastError string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delivery := f.inboxDeliveryByID(id)
+	if delivery == nil || delivery.Status != "sending" || delivery.ClaimToken != claimToken {
+		return 0, nil
+	}
+	delivery.Status = "failed"
+	delivery.LastError = pgtype.Text{String: lastError, Valid: true}
+	delivery.ClaimToken = pgtype.UUID{}
+	delivery.ClaimExpiresAt = pgtype.Timestamptz{}
+	delivery.UpdatedAt = pgtype.Timestamptz{Time: f.inboxNowTime(), Valid: true}
+	return 1, nil
+}
+
+func (f *fakePatcherQueries) CancelInboxLarkDelivery(_ context.Context, id, claimToken pgtype.UUID, reason string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delivery := f.inboxDeliveryByID(id)
+	if delivery == nil || delivery.Status != "sending" || delivery.ClaimToken != claimToken {
+		return 0, nil
+	}
+	delivery.Status = "cancelled"
+	delivery.CancelledReason = pgtype.Text{String: reason, Valid: true}
+	delivery.ClaimToken = pgtype.UUID{}
+	delivery.ClaimExpiresAt = pgtype.Timestamptz{}
+	delivery.UpdatedAt = pgtype.Timestamptz{Time: f.inboxNowTime(), Valid: true}
+	return 1, nil
+}
+
+func (f *fakePatcherQueries) RecoverStaleInboxLarkDeliveries(_ context.Context) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	now := f.inboxNowTime()
+	var recovered int64
+	for _, delivery := range f.inboxDeliveries {
+		if delivery.Status != "sending" || !delivery.ClaimExpiresAt.Valid || delivery.ClaimExpiresAt.Time.After(now) {
+			continue
+		}
+		destination, ok := f.inboxDestinations[inboxMemberKey(delivery.WorkspaceID, delivery.RecipientMemberID)]
+		if ok && destination.Status == "active" &&
+			destination.InstallationID == delivery.InstallationID &&
+			destination.ChannelUserID == delivery.ChannelUserID {
+			delivery.Status = "retry"
+			delivery.NextAttemptAt = pgtype.Timestamptz{Time: now, Valid: true}
+		} else {
+			delivery.Status = "cancelled"
+			delivery.CancelledReason = pgtype.Text{String: "target_changed_or_disabled", Valid: true}
+		}
+		delivery.ClaimToken = pgtype.UUID{}
+		delivery.ClaimExpiresAt = pgtype.Timestamptz{}
+		delivery.UpdatedAt = pgtype.Timestamptz{Time: now, Valid: true}
+		recovered++
+	}
+	return recovered, nil
+}
+
+func (f *fakePatcherQueries) inboxDeliveryByID(id pgtype.UUID) *db.InboxLarkDelivery {
+	for _, delivery := range f.inboxDeliveries {
+		if delivery.ID == id {
+			return delivery
+		}
+	}
+	return nil
 }
 
 func (f *fakePatcherQueries) GetAgentTask(ctx context.Context, id pgtype.UUID) (db.AgentTaskQueue, error) {
@@ -104,7 +309,22 @@ func (f *fakePatcherQueries) GetWorkspace(context.Context, pgtype.UUID) (db.Work
 	return db.Workspace{}, pgx.ErrNoRows
 }
 func (f *fakePatcherQueries) GetLarkInstallation(ctx context.Context, id pgtype.UUID) (Installation, error) {
+	f.mu.Lock()
+	f.installationGetIDs = append(f.installationGetIDs, id)
+	f.mu.Unlock()
 	return f.installation, f.installationErr
+}
+func (f *fakePatcherQueries) FindChannelBindingForMember(ctx context.Context, arg db.FindChannelBindingForMemberParams) (db.ChannelUserBinding, error) {
+	return f.memberBinding, f.memberBindingErr
+}
+func (f *fakePatcherQueries) FindChannelBindingForMemberOnAgentInstallation(ctx context.Context, arg db.FindChannelBindingForMemberOnAgentInstallationParams) (db.ChannelUserBinding, error) {
+	f.mu.Lock()
+	f.agentBindingCalls++
+	f.mu.Unlock()
+	return f.agentMemberBinding, f.agentMemberBindingErr
+}
+func (f *fakePatcherQueries) GetWorkspace(ctx context.Context, id pgtype.UUID) (db.Workspace, error) {
+	return f.workspace, f.workspaceErr
 }
 func (f *fakePatcherQueries) GetLarkChatSessionBindingBySession(ctx context.Context, sessID pgtype.UUID) (ChatSessionBinding, error) {
 	return f.binding, f.bindingErr
@@ -144,7 +364,21 @@ type fakeAPIClient struct {
 	textSendReturn string
 	mdCardErr      error
 	mdCardReturn   string
-	bindingSent    []BindingPromptParams
+	userTextSent   []SendUserTextParams
+	userTextErr    error
+	userTextReturn string
+	userCardSent   []SendUserMarkdownCardParams
+	userCardErr    error
+	userCardReturn string
+	// userTextStarted receives one signal per SendUserTextMessage call and
+	// userTextBlock, when non-nil, holds the call until closed or the
+	// context expires. Together they let a test prove the event publisher
+	// returns while a send is still in flight.
+	userTextStarted chan struct{}
+	userTextBlock   chan struct{}
+	userCardStarted chan struct{}
+	userCardBlock   chan struct{}
+	bindingSent     []BindingPromptParams
 	// threadReplyErr, when non-nil, is returned by the three send
 	// methods whenever the call carries a thread ReplyTarget, while the
 	// attempt is still recorded. Tests inject either a classified
@@ -187,6 +421,48 @@ func (f *fakeAPIClient) SendTextMessage(ctx context.Context, p SendTextParams) (
 		return "", f.threadReplyErr
 	}
 	return f.textSendReturn, f.textSendErr
+}
+func (f *fakeAPIClient) SendUserTextMessage(ctx context.Context, p SendUserTextParams) (string, error) {
+	f.mu.Lock()
+	f.userTextSent = append(f.userTextSent, p)
+	started := f.userTextStarted
+	block := f.userTextBlock
+	f.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return f.userTextReturn, f.userTextErr
+}
+func (f *fakeAPIClient) SendUserMarkdownCard(ctx context.Context, p SendUserMarkdownCardParams) (string, error) {
+	f.mu.Lock()
+	f.userCardSent = append(f.userCardSent, p)
+	started := f.userCardStarted
+	block := f.userCardBlock
+	f.mu.Unlock()
+	if started != nil {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	return f.userCardReturn, f.userCardErr
 }
 func (f *fakeAPIClient) SendMarkdownCard(ctx context.Context, p SendMarkdownCardParams) (string, error) {
 	f.mu.Lock()
@@ -241,10 +517,16 @@ func newTestPatcher(t *testing.T) (*Patcher, *fakePatcherQueries, *fakeAPIClient
 			Status:             string(InstallationActive),
 			AgentID:            uuidFromString(t, "aaaa1111-aaaa-aaaa-aaaa-aaaaaaaaaaaa"),
 		},
-		agent:   db.Agent{Name: "TestAgent"},
-		cardErr: pgx.ErrNoRows,
+		agent:             db.Agent{Name: "TestAgent"},
+		cardErr:           pgx.ErrNoRows,
+		inboxDestinations: make(map[string]db.InboxLarkDestination),
+		inboxDeliveries:   make(map[string]*db.InboxLarkDelivery),
 	}
-	api := &fakeAPIClient{sendReturn: "lark_card_msg_1", textSendReturn: "lark_text_msg_1"}
+	api := &fakeAPIClient{
+		sendReturn:     "lark_card_msg_1",
+		textSendReturn: "lark_text_msg_1",
+		userCardReturn: "lark_user_card_msg_1",
+	}
 	p := NewPatcher(q, fakeCredentials{secret: "shh"}, api, PatcherConfig{
 		Logger: newDiscardLogger(),
 		Now:    time.Now,
@@ -282,6 +564,36 @@ func TestPatcherSendsSealedChannelTaskReply(t *testing.T) {
 	defer api.mu.Unlock()
 	if len(api.textSent) != 1 || api.textSent[0].Text != "channel answer" {
 		t.Fatalf("sealed channel reply must reach Lark; textSent=%+v", api.textSent)
+	}
+}
+
+// A message-mode autopilot task starts from a hidden server-authored kickoff,
+// so its input batch is not channel-ingested. Its delivery snapshot still says
+// the reply belongs in the bound p2p conversation; the autopilot run id is the
+// discriminator that lets that one case through.
+func TestPatcherDeliversAutopilotMessageTaskWithoutChannelInput(t *testing.T) {
+	p, q, api := newTestPatcher(t)
+	taskID := uuidFromString(t, "ee565656-ee56-ee56-ee56-eeeeeeeeeeee")
+	q.task = db.AgentTaskQueue{
+		ChatInputTaskID: taskID,
+		AutopilotRunID:  uuidFromString(t, "aa565656-aa56-aa56-aa56-aaaaaaaaaaaa"),
+	}
+
+	p.handleEvent(events.Event{
+		Type:          protocol.EventChatDone,
+		TaskID:        uuidString(taskID),
+		ChatSessionID: uuidString(q.binding.ChatSessionID),
+		Payload: protocol.ChatDonePayload{
+			TaskID:        uuidString(taskID),
+			ChatSessionID: uuidString(q.binding.ChatSessionID),
+			Content:       "autopilot report",
+		},
+	})
+
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.textSent) != 1 || api.textSent[0].Text != "autopilot report" {
+		t.Fatalf("autopilot message reply must reach Lark; textSent=%+v", api.textSent)
 	}
 }
 

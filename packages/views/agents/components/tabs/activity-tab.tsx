@@ -43,7 +43,13 @@ import {
   ObjectSectionCard,
 } from "../../../layout/object-page";
 import { taskStatusConfig } from "../../config";
-import { cancellationActorLabel, cancelReasonLabel, failureReasonLabel } from "./task-failure";
+import {
+  cancellationActorLabel,
+  cancelReasonLabel,
+  cleanupWarningLabel,
+  failureReasonLabel,
+  hasCleanupWarning,
+} from "./task-failure";
 import { Sparkline } from "../sparkline";
 import { useT, useTimeAgo } from "../../../i18n";
 
@@ -661,6 +667,75 @@ function LiveTaskRow({
     }
   };
 
+  const isTerminalStatus =
+    task.status === "completed" ||
+    task.status === "failed" ||
+    task.status === "cancelled";
+  const sourceFallback = !hasIssue
+    ? task.kind === "quick_create"
+      ? isTerminalStatus
+        ? t(($) => $.tab_body.activity.source_quick_create)
+        : t(($) => $.tab_body.activity.source_creating_issue)
+      : task.chat_session_id
+        ? t(($) => $.tab_body.activity.source_chat_session)
+        : task.autopilot_run_id
+          ? t(($) => $.tab_body.activity.source_autopilot_run)
+          : t(($) => $.tab_body.activity.source_untracked)
+    : null;
+
+  const SourceIcon = hasIssue
+    ? Hash
+    : task.chat_session_id
+      ? MessageSquare
+      : task.autopilot_run_id
+        ? Workflow
+        : CircleHelp;
+  const sourceLabel = hasIssue
+    ? t(($) => $.tab_body.activity.source_issue)
+    : task.chat_session_id
+      ? t(($) => $.tab_body.activity.source_chat)
+      : task.autopilot_run_id
+        ? t(($) => $.tab_body.activity.source_autopilot)
+        : t(($) => $.tab_body.activity.source_untracked);
+
+  const timeText =
+    timeMode === "active"
+      ? activeTaskTimeText(task, t, timeAgo)
+      : task.completed_at
+        ? timeAgo(task.completed_at)
+        : "—";
+
+  // Failure reason. The back-end emits "" on non-failed tasks (omitempty
+  // strips it on the wire) so the truthy guard is the right shape.
+  // failureReasonLabel takes the raw open string because the taxonomy grows,
+  // so there is no enum to cast to. Cancelled rows get a
+  // label only when the SERVER cancelled them for a persisted reason
+  // (worktree claim gate, preserved-work delivery); a user's own cancel
+  // stays a plain "Cancelled".
+  const failureLabel =
+    task.status === "failed"
+      ? failureReasonLabel(task.failure_reason, t)
+      : cancelReasonLabel(task, t);
+  const cleanupLabel = hasCleanupWarning(task) ? cleanupWarningLabel(t) : null;
+  const statusLabel = cancellationActorLabel(task, t) ?? taskStatusLabel(task.status, t);
+
+  // Only show duration for terminal rows. An active row's duration is
+  // inferred from the timeText already ("Started 2m ago") and adding a
+  // second time bubble next to it just clutters the line.
+  let durationText: string | null = null;
+  if (timeMode === "completed" && task.started_at && task.completed_at) {
+    const dur =
+      new Date(task.completed_at).getTime() -
+      new Date(task.started_at).getTime();
+    if (dur > 0) durationText = formatDurationMs(dur);
+  }
+
+  const rowClass =
+    timeMode === "completed"
+      ? "group flex items-center gap-3 px-3 py-3 transition-colors hover:bg-muted/30"
+      : `group flex items-center gap-3 rounded-md border px-3 py-3 ${
+          isRunning ? "border-brand/40 bg-brand/5" : ""
+        }`;
   return (
     <div className="group flex items-center gap-3 px-3 py-2.5">
       <span
@@ -689,6 +764,47 @@ function LiveTaskRow({
         </div>
         <div className="flex min-w-0">
           <TaskTitle task={task} title={title} />
+          <Sep />
+          <span>{timeText}</span>
+          {durationText && (
+            <>
+              <Sep />
+              <span>{durationText}</span>
+            </>
+          )}
+          {cleanupLabel && (
+            <>
+              <Sep />
+              <span className="text-warning">{cleanupLabel}</span>
+            </>
+          )}
+          {failureLabel && (
+            <>
+              <Sep />
+              {/* The localized reason is the whole user-facing explanation
+                  here. The raw `task.error` used to ride along as this
+                  element's `title`, which put untranslated English (and
+                  absolute paths) in front of every non-English workspace
+                  (#7411); the full diagnostic lives in the transcript's Run
+                  details instead. */}
+              <span className="text-destructive">{failureLabel}</span>
+            </>
+          )}
+          {/* Accountable member (MUL-4302 §9): whose behalf this run is on.
+              A leading separator keeps the avatar on the same middot rhythm as
+              the rest of the meta line instead of glued to the duration. The
+              guard mirrors the badge's own render condition (avatar-only needs
+              an initiator) so no dangling separator is left for an
+              unattributed run. */}
+          {task.attribution?.initiator && (
+            <>
+              <Sep />
+              <AttributionBadge
+                attribution={task.attribution}
+                variant="avatar"
+              />
+            </>
+          )}
         </div>
       </div>
       <span className="hidden shrink-0 text-caption text-muted-foreground sm:inline">

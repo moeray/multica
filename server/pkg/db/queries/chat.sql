@@ -41,8 +41,21 @@ WHERE cs.id = $1
       SELECT 1 FROM chat_message AS public_message
       WHERE public_message.chat_session_id = cs.id
         AND public_message.message_kind != 'channel_command'
+        AND public_message.message_kind != 'autopilot_kickoff'
     )
   );
+
+-- name: ListChannelIngestedChatSessions :many
+-- Batch projection of durable channel provenance, used to classify Chats whose
+-- binding row no longer exists. channel_ingested is stamped inside the channel
+-- append transaction and never mutated, so it survives archiving and the
+-- binding deletion the pre-MP-70 archive path performed. Without it a Chat whose
+-- binding row was deleted becomes indistinguishable from a first-party Chat and
+-- loses every affordance that could bring its channel route back.
+SELECT DISTINCT chat_session_id
+FROM chat_message
+WHERE chat_session_id = ANY(@chat_session_ids::uuid[])
+  AND channel_ingested;
 
 -- name: ListChatSessionsByCreator :many
 -- IM-style list: each active session with its unread *count* (assistant
@@ -63,7 +76,7 @@ LEFT JOIN LATERAL (
   SELECT content, role, created_at, failure_reason, message_kind
     FROM chat_message m
    WHERE m.chat_session_id = cs.id
-     AND m.message_kind != 'channel_command'
+     AND m.message_kind NOT IN ('channel_command', 'autopilot_kickoff')
    ORDER BY m.created_at DESC
    LIMIT 1
 ) lm ON true
@@ -100,7 +113,7 @@ LEFT JOIN LATERAL (
   SELECT content, role, created_at, failure_reason, message_kind
     FROM chat_message m
    WHERE m.chat_session_id = cs.id
-     AND m.message_kind != 'channel_command'
+     AND m.message_kind NOT IN ('channel_command', 'autopilot_kickoff')
    ORDER BY m.created_at DESC
    LIMIT 1
 ) lm ON true
@@ -193,6 +206,7 @@ WHERE session.id = @id
     WHERE message.chat_session_id = session.id
       AND message.role = 'user'
       AND message.message_kind != 'channel_command'
+      AND message.message_kind != 'autopilot_kickoff'
   )
 RETURNING *;
 
@@ -210,6 +224,7 @@ WHERE session.id = @id
     WHERE message.chat_session_id = session.id
       AND message.role = 'user'
       AND message.message_kind != 'channel_command'
+      AND message.message_kind != 'autopilot_kickoff'
   )
 RETURNING *;
 
@@ -224,12 +239,14 @@ WHERE session.id = @id
       AND message.chat_session_id = session.id
       AND message.role = 'user'
       AND message.message_kind != 'channel_command'
+      AND message.message_kind != 'autopilot_kickoff'
   )
   AND NOT EXISTS (
     SELECT 1 FROM chat_message AS other_message
     WHERE other_message.chat_session_id = session.id
       AND other_message.role = 'user'
       AND other_message.message_kind != 'channel_command'
+      AND other_message.message_kind != 'autopilot_kickoff'
       AND other_message.id != @message_id
   )
 RETURNING *;
@@ -491,7 +508,7 @@ WHERE id = $1;
 INSERT INTO chat_message (
     chat_session_id, role, content, task_id, failure_reason, elapsed_ms,
     message_kind, quick_actions, channel_media_pending_until, channel_ingested,
-    channel_context_revision, id, wakeup_id
+    channel_context_revision, actor_agent_id, review_passed, dedupe_key, id, wakeup_id
 )
 VALUES (
     $1, $2, $3, sqlc.narg(task_id), sqlc.narg(failure_reason), sqlc.narg(elapsed_ms),
@@ -507,10 +524,33 @@ VALUES (
          ELSE now() + make_interval(secs => sqlc.narg(channel_media_pending_secs)::float8) END,
     COALESCE(sqlc.narg(channel_ingested)::boolean, FALSE),
     sqlc.narg(channel_context_revision),
+    sqlc.narg(actor_agent_id),
+    sqlc.narg(review_passed),
+    sqlc.narg(dedupe_key),
     COALESCE(sqlc.narg('id')::uuid, gen_random_uuid()),
     sqlc.narg(wakeup_id)::uuid
 )
 RETURNING *;
+
+-- name: CreateAgentChatMessage :one
+-- Idempotent insert for server-authored agent messages. The partial unique
+-- index on (chat_session_id, dedupe_key) makes a retried producer return no
+-- row here; callers then read the existing row with GetChatMessageByDedupeKey.
+INSERT INTO chat_message (
+    chat_session_id, role, content, task_id, message_kind, actor_agent_id,
+    review_passed, dedupe_key, id
+)
+VALUES (
+    $1, $2, $3, sqlc.narg(task_id), $4, sqlc.narg(actor_agent_id),
+    sqlc.narg(review_passed), $5, COALESCE(sqlc.narg('id')::uuid, gen_random_uuid())
+)
+ON CONFLICT (chat_session_id, dedupe_key) WHERE dedupe_key IS NOT NULL
+DO NOTHING
+RETURNING *;
+
+-- name: GetChatMessageByDedupeKey :one
+SELECT * FROM chat_message
+WHERE chat_session_id = $1 AND dedupe_key = $2;
 
 -- name: TaskHasChannelIngestedMessages :one
 -- Immutable channel provenance for a task's user-message input batch:
@@ -676,6 +716,57 @@ UPDATE chat_message
 SET task_id = $2
 WHERE id = $1 AND role = 'user';
 
+-- name: LinkPendingAgentChatMessagesToTask :exec
+-- Owns the server-authored assistant rows of this session for exactly one turn:
+-- the next turn created after they landed. task_id cannot answer this — a
+-- mirror message (a review result written back into the chat) has no producing
+-- turn, which is why it was invisible to the resuming session — so
+-- context_task_id records "this turn must read me" separately (MP-68).
+--
+-- The predicate is structural, not a message_kind whitelist: every assistant row
+-- with no task is server-authored and belongs in the context of whatever turn
+-- comes next, so a future mirror kind needs no change here. The one EXCLUSION is
+-- onboarding_opening — the server-written first assistant row of a Mika
+-- onboarding chat. It also has no producing turn, but it is the member's own
+-- opening reply, already in the transcript they read and already quoted by the
+-- kickoff that this turn adopts; injecting it would present Mika's introduction
+-- to herself for a third time. Excluding a known non-mirror is not the same as
+-- enumerating mirrors: anything new is still picked up by default.
+--
+-- created_at < the task's creation is what makes the set deterministic and
+-- bounded: a message that arrives while the turn is already queued or running
+-- belongs to the turn AFTER it, never to this one. context_task_id IS NULL is
+-- what prevents a replay — once stamped, the row is never selected again.
+--
+-- Runs in the caller's transaction, next to LinkUnownedChannelChatMessagesToTask,
+-- so a task row and its injected context commit together.
+UPDATE chat_message AS message
+SET context_task_id = @task_id
+WHERE message.chat_session_id = @chat_session_id
+  AND message.role = 'assistant'
+  AND message.task_id IS NULL
+  AND message.message_kind != 'onboarding_opening'
+  AND message.context_task_id IS NULL
+  AND message.created_at < (SELECT task.created_at FROM agent_task_queue AS task WHERE task.id = @task_id);
+
+-- name: InheritChatContextMessagesForRetryTask :exec
+-- An auto-retry clone is the SAME turn retried, so it must read the same
+-- injected rows its parent would have read. Moving the stamp (rather than
+-- copying it) keeps the one-owner invariant: the failed attempt is dead, and a
+-- row left pointing at it would be injected by nobody (MP-68).
+UPDATE chat_message
+SET context_task_id = @child_task_id
+WHERE context_task_id = @parent_task_id;
+
+-- name: ListChatContextMessagesForTask :many
+-- The mirrored rows this turn must read, in transcript order. Keyed by the
+-- (chat_session_id, context_task_id) index; the session id is redundant to the
+-- answer but turns the lookup into an index probe instead of a scan.
+SELECT * FROM chat_message
+WHERE chat_session_id = @chat_session_id
+  AND context_task_id = @context_task_id
+ORDER BY created_at, id;
+
 -- name: LinkUnownedChannelChatMessagesToTask :exec
 -- Seals the trailing channel-message batch to its task. The task row and these
 -- links are committed together, so an older in-flight task cannot absorb a
@@ -697,9 +788,18 @@ WHERE id = $1 AND role = 'user';
 -- The reply's turn is compared through COALESCE(chat_input_task_id, id): an
 -- auto-retry clone gets a fresh id while inheriting the root's batch, and it is
 -- the ROOT's creation time that says which messages that batch could contain.
--- A non-user row with no task (or whose task row is gone) still counts as a
--- boundary — unattributable output is treated as possibly answering, so the
--- pre-ownership rows of a legacy session are never swept into a new batch.
+--
+-- A non-user row with NO producing turn (task_id IS NULL) is not an answer and
+-- is therefore not a boundary (MP-69). This is the same structural split MP-68
+-- uses to decide which rows the next turn must READ: a mirror — a review result
+-- written back into the transcript — was authored by the server, answers no
+-- batch, and is stamped for the upcoming turn instead. Counting it as a
+-- boundary let one land between the user message and the debounce flush and hide
+-- that message from the very turn about to read the mirror, which then sealed
+-- zero rows and was cancelled for having an empty input batch (GH #6591). Only
+-- a row that has a task_id can have answered something; output whose task row is
+-- GONE (task_id set, row missing) still counts as a boundary, because
+-- unattributable output is treated as possibly answering.
 UPDATE chat_message AS message
 SET task_id = @task_id
 FROM agent_task_queue AS task
@@ -725,6 +825,7 @@ WHERE message.chat_session_id = @chat_session_id
         ON prior_batch.id = COALESCE(prior_turn.chat_input_task_id, prior_turn.id)
       WHERE prior.chat_session_id = @chat_session_id
         AND prior.role != 'user'
+        AND prior.task_id IS NOT NULL
         AND (prior.created_at, prior.id) > (message.created_at, message.id)
         AND (prior_batch.id IS NULL OR prior_batch.created_at > message.created_at)
   );
@@ -785,7 +886,8 @@ RETURNING task.*;
 DELETE FROM chat_message AS message
 WHERE message.task_id = $1
   AND message.role = 'user'
-  AND message.message_kind <> 'onboarding_kickoff'
+  -- autopilot_kickoff is server-authored context, never the member's draft.
+  AND message.message_kind NOT IN ('onboarding_kickoff', 'autopilot_kickoff')
   -- A wakeup turn's input is the platform's, never a draft to restore.
   AND message.message_kind <> 'wakeup'
   -- Guidance already accepted into a run is conversation history, not the
@@ -852,6 +954,7 @@ WHERE task_id = $1
 SELECT message.* FROM chat_message AS message
 WHERE message.chat_session_id = $1
   AND message.message_kind != 'channel_command'
+  AND message.message_kind != 'autopilot_kickoff'
   AND NOT (
     message.role = 'user'
     AND EXISTS (
@@ -1039,7 +1142,7 @@ WITH latest_visible AS (
       -- moving it to dispatch time reverses that, and because the batch's two
       -- rows would then share one timestamp, their order falls to random UUIDs
       -- (MUL-5827).
-      AND claimed_input.message_kind <> 'onboarding_kickoff'
+      AND claimed_input.message_kind NOT IN ('onboarding_kickoff', 'autopilot_kickoff')
 )
 UPDATE chat_message AS claimed_input
 SET created_at = GREATEST(
@@ -1068,7 +1171,7 @@ WHERE queued_input.chat_session_id = $1
   -- Same exclusion, same reason as ReanchorClaimedDirectChatInput: the hidden
   -- kickoff has no visible position to fix, and moving it would put the
   -- product's context after the member's message inside one input batch.
-  AND queued_input.message_kind <> 'onboarding_kickoff'
+  AND queued_input.message_kind NOT IN ('onboarding_kickoff', 'autopilot_kickoff')
   AND queued_input.created_at <= sqlc.arg('assistant_created_at')::timestamptz
   AND EXISTS (
     SELECT 1
@@ -1101,6 +1204,7 @@ WHERE queued_input.chat_session_id = $1
 SELECT message.* FROM chat_message AS message
 WHERE message.chat_session_id = $1
   AND message.message_kind != 'channel_command'
+  AND message.message_kind != 'autopilot_kickoff'
   AND NOT (
     message.role = 'user'
     AND EXISTS (
@@ -1415,6 +1519,7 @@ LEFT JOIN LATERAL (
     FROM chat_message AS input
     WHERE input.task_id = COALESCE(task.chat_input_task_id, task.id)
       AND input.role = 'user'
+      AND input.message_kind <> 'autopilot_kickoff'
     ORDER BY input.created_at ASC, input.id ASC
     LIMIT 1
 ) AS message ON TRUE
@@ -1539,7 +1644,9 @@ WHERE id = $1;
 -- instead of repeating the introduction every turn (MUL-4259).
 SELECT EXISTS (
     SELECT 1 FROM chat_message
-    WHERE chat_session_id = $1 AND role = 'user'
+    WHERE chat_session_id = $1
+      AND role = 'user'
+      AND message_kind != 'autopilot_kickoff'
 ) AS has_user_message;
 
 -- name: ChatSessionHasPublicUserMessage :one
@@ -1548,6 +1655,7 @@ SELECT EXISTS (
     WHERE chat_session_id = $1
       AND role = 'user'
       AND message_kind != 'channel_command'
+      AND message_kind != 'autopilot_kickoff'
 ) AS has_public_user_message;
 
 -- name: CreateChatDraftRestore :one

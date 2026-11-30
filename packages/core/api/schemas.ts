@@ -61,6 +61,8 @@ import type {
   ListDingTalkInstallationsResponse,
   ListDingTalkGroupsResponse,
   RedeemDingTalkBindingTokenResponse,
+  LarkInboxSettingsResponse,
+  LarkInboxTestResponse,
   WecomInstallation,
   ListLarkInstallationsResponse,
   ListWecomInstallationsResponse,
@@ -1157,9 +1159,20 @@ export const ChatMessageSchema = z.object({
   failure_reason: z.string().nullable().optional(),
   elapsed_ms: z.number().nullable().optional(),
   message_kind: z
-    .enum(["message", "no_response", "onboarding_kickoff", "onboarding_opening", "wakeup"])
+    .enum([
+      "message",
+      "no_response",
+      "onboarding_kickoff",
+      "onboarding_opening",
+      "wakeup",
+      "autopilot_kickoff",
+      "agent_report",
+      "review_result",
+    ])
     .catch("message")
     .optional(),
+  actor_agent_id: z.string().nullable().optional(),
+  review_passed: z.boolean().nullable().optional(),
   // Optional additive data degrades independently: a malformed suggestion
   // must not hide the assistant reply that contains it.
   quick_actions: z.array(ChatQuickActionSchema).catch([]).optional().default([]),
@@ -2564,6 +2577,8 @@ export const AgentTaskSchema = z.object({
   durable_work_dir: z.string().optional().catch(undefined),
   relative_durable_work_dir: z.string().optional().catch(undefined),
   branch_name: z.string().optional().catch(undefined),
+  cleanup_warning: z.string().optional().catch(undefined),
+  completion_outcome: z.string().optional().catch(undefined),
   attribution: TaskAttributionSchema.optional(),
   // Per-run token usage. Same independent-degradation rule as the coverage
   // arrays above: usage is additive display metadata, so one malformed entry
@@ -2692,12 +2707,17 @@ const ChatLastMessageSchema = z.object({
     "onboarding_kickoff",
     "onboarding_opening",
     "wakeup",
+    "autopilot_kickoff",
+    "agent_report",
+    "review_result",
   ]).optional().catch(undefined),
 }).loose();
 
 const ChatChannelSourceSchema = z.object({
   channel_type: z.string().default(""),
+  chat_type: z.string().optional().catch(undefined),
   installation_id: z.string().default(""),
+  channel_chat_id: z.string().optional().catch(undefined),
   route_revision: z.number().default(0),
 }).loose();
 
@@ -2715,6 +2735,7 @@ export const ChatSessionSchema: z.ZodType<ChatSession> = z.object({
   pinned: z.boolean().optional(),
   channel_source: ChatChannelSourceSchema.optional().catch(undefined),
   is_current_channel_route: z.boolean().optional().catch(undefined),
+  channel_origin: z.boolean().optional().catch(undefined),
   created_at: z.string().default(""),
   updated_at: z.string().default(""),
 }).loose();
@@ -4556,6 +4577,75 @@ export const EMPTY_REDEEM_DINGTALK_BINDING_TOKEN_RESPONSE: RedeemDingTalkBinding
 // state rather than a Connect dialog whose submit is guaranteed to fail), and a
 // missing `status` defaults to "revoked" rather than "active" so a broken read
 // never shows a bot as connected when it may not be.
+// Explicit Lark inbox notification destination. The inbox dialog is a primary
+// UI surface, so malformed rows degrade to an empty target/delivery list
+// rather than taking the dialog down. `.loose()` keeps newer backend fields
+// forward compatible.
+export const InboxLarkDestinationSchema = z.object({
+  id: z.string(),
+  installation_id: z.string().default(""),
+  channel_user_id: z.string().default(""),
+  status: z.string().default("unavailable"),
+  kind: z.string().default("agent"),
+  agent_id: z.string().optional(),
+  bot_open_id: z.string().default(""),
+  region: z.string().optional(),
+  last_test_status: z.string().optional(),
+  last_test_error: z.string().optional(),
+  last_test_at: z.string().optional(),
+  created_at: z.string().default(""),
+  updated_at: z.string().default(""),
+}).loose();
+
+export const InboxLarkTargetSchema = z.object({
+  installation_id: z.string(),
+  kind: z.string().default("agent"),
+  agent_id: z.string().optional(),
+  channel_user_id: z.string().default(""),
+  bot_open_id: z.string().default(""),
+  region: z.string().optional(),
+}).loose();
+
+export const InboxLarkDeliverySchema = z.object({
+  id: z.string(),
+  inbox_item_id: z.string().default(""),
+  installation_id: z.string().default(""),
+  channel_user_id: z.string().default(""),
+  status: z.string().default("failed"),
+  attempts: z.number().int().nonnegative().default(0),
+  next_attempt_at: z.string().optional(),
+  last_error: z.string().optional(),
+  cancelled_reason: z.string().optional(),
+  created_at: z.string().default(""),
+  updated_at: z.string().default(""),
+  delivered_at: z.string().optional(),
+}).loose();
+
+export const LarkInboxSettingsResponseSchema = z.object({
+  configured: z.boolean().default(false),
+  install_supported: z.boolean().optional(),
+  destination: InboxLarkDestinationSchema.nullish().transform((value) => value ?? null),
+  targets: z.array(InboxLarkTargetSchema).catch([]).default([]),
+  deliveries: z.array(InboxLarkDeliverySchema).catch([]).default([]),
+}).loose();
+
+export const EMPTY_LARK_INBOX_SETTINGS: LarkInboxSettingsResponse = {
+  configured: false,
+  install_supported: false,
+  destination: null,
+  targets: [],
+  deliveries: [],
+};
+
+export const LarkInboxTestResponseSchema = z.object({
+  ok: z.boolean().default(false),
+  error: z.string().optional(),
+}).loose();
+
+export const EMPTY_LARK_INBOX_TEST_RESPONSE: LarkInboxTestResponse = {
+  ok: false,
+};
+
 export const WecomInstallationSchema = z.object({
   id: z.string(),
   workspace_id: z.string().default(""),

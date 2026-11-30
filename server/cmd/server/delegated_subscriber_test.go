@@ -766,3 +766,145 @@ func TestDelegatedIssueCreated_NotifiesTheHumanOwner(t *testing.T) {
 		}
 	})
 }
+
+
+// TestDeliverToSubscriber_DelegatedTier pins the noise contract. The delegated
+// tier receives only direct mentions, failures/blocks, and comments: the final
+// agent comment carries the task result, so status transitions are suppressed
+// to avoid sending a second notification for the same outcome.
+func TestDeliverToSubscriber_DelegatedTier(t *testing.T) {
+	cases := []struct {
+		name      string
+		reason    string
+		notifType string
+		want      bool
+	}{
+		{"direct subscriber keeps every event", "creator", "status_changed", true},
+		{"direct subscriber keeps comments", "assignee", "new_comment", true},
+
+		{"delegated skips routine progress", "delegated", "status_changed", false},
+		{"delegated skips assignee churn", "delegated", "assignee_changed", false},
+		{"delegated skips date churn", "delegated", "due_date_changed", false},
+
+		{"delegated gets the final comment", "delegated", "new_comment", true},
+
+		{"delegated always gets direct mentions", "delegated", "mentioned", true},
+		{"delegated always gets failures", "delegated", "task_failed", true},
+		{"delegated always gets agent_blocked", "delegated", "agent_blocked", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := deliverToSubscriber(tc.reason, tc.notifType); got != tc.want {
+				t.Fatalf("deliverToSubscriber(%q, %q) = %v, want %v",
+					tc.reason, tc.notifType, got, tc.want)
+			}
+		})
+	}
+}
+
+
+// TestDelegatedTier_CompletionCommentCarriesResultOnce covers the path a unit
+// test of deliverToSubscriber alone cannot catch. The human is BOTH a direct
+// subscriber of the parent and a delegate on the child. status_changed must not
+// reach them directly or through the parent bubble; the agent's completion
+// comment is the one notification, and it carries the result body.
+func TestDelegatedTier_CompletionCommentCarriesResultOnce(t *testing.T) {
+	ctx := context.Background()
+	queries := db.New(testPool)
+	bus := events.New()
+
+	agentID, runtimeID := firstFixtureAgent(t)
+	parentID := createTestIssue(t, testWorkspaceID, testUserID)
+	t.Cleanup(func() { cleanupTestIssue(t, parentID) })
+
+	// Direct on the parent — the human filed the epic themselves.
+	if _, err := queries.AddIssueSubscriber(ctx, db.AddIssueSubscriberParams{
+		IssueID:  util.MustParseUUID(parentID),
+		UserType: "member",
+		UserID:   util.MustParseUUID(testUserID),
+		Reason:   "creator",
+	}); err != nil {
+		t.Fatalf("subscribe parent: %v", err)
+	}
+
+	// Agent files a child; the delegated rule subscribes the human to it.
+	registerSubscriberListeners(bus, testPool)
+	task := createAgentTaskWithOriginator(t, agentID, runtimeID, util.MustParseUUID(testUserID))
+	childID := createAgentOriginIssue(t, agentID, "agent_create", task, util.MustParseUUID(parentID))
+	publishAgentIssueCreated(bus, childID, agentID)
+	if got := subscriberReason(t, queries, childID, "member", testUserID); got != "delegated" {
+		t.Fatalf("child subscription reason = %q, want delegated", got)
+	}
+
+	countInbox := func() int {
+		t.Helper()
+		var n int
+		if err := testPool.QueryRow(ctx,
+			`SELECT COUNT(*) FROM inbox_item WHERE recipient_type='member' AND recipient_id=$1 AND issue_id=$2`,
+			testUserID, childID,
+		).Scan(&n); err != nil {
+			t.Fatalf("count inbox: %v", err)
+		}
+		return n
+	}
+	t.Cleanup(func() {
+		testPool.Exec(context.Background(), `DELETE FROM inbox_item WHERE issue_id = $1`, childID)
+	})
+
+	// The new status travels as notifySubscribers' issueStatus argument, not on
+	// the event. The agent actor matters: notifyIssueSubscribers skips the actor,
+	// and a human-actored event would skip the recipient under test.
+	agentEvent := events.Event{
+		Type:        protocol.EventIssueUpdated,
+		WorkspaceID: testWorkspaceID,
+		ActorType:   "agent",
+		ActorID:     agentID,
+	}
+
+	// Routine progress on the child stays suppressed for the delegate, and the
+	// parent bubble must not smuggle it back in.
+	notifySubscribers(ctx, queries, bus, childID, "in_progress", testWorkspaceID,
+		agentEvent, nil, "status_changed", "info", "child", "", emptyDetails)
+	if n := countInbox(); n != 0 {
+		t.Fatalf("routine child progress reached the inbox %d time(s) — the parent bubble bypassed the tier", n)
+	}
+
+	// The completion status is suppressed too: the final comment carries the
+	// result, and the parent bubble must not smuggle the event back in.
+	notifySubscribers(ctx, queries, bus, childID, "in_review", testWorkspaceID,
+		agentEvent, nil, "status_changed", "info", "child", "", emptyDetails)
+	if n := countInbox(); n != 0 {
+		t.Fatalf("completion status reached the delegate inbox %d time(s); the final comment should be the only push", n)
+	}
+
+	// The agent's final comment is the one notification, and its body is the
+	// result the human needs to read.
+	const resultBody = "Done: all tests pass."
+	notifySubscribers(ctx, queries, bus, childID, "in_review", testWorkspaceID,
+		agentEvent, nil, "new_comment", "info", "child", resultBody, emptyDetails)
+	if n := countInbox(); n != 1 {
+		t.Fatalf("expected exactly 1 inbox row for the completion comment, got %d", n)
+	}
+	var gotBody string
+	if err := testPool.QueryRow(ctx,
+		`SELECT body FROM inbox_item WHERE recipient_type='member' AND recipient_id=$1 AND issue_id=$2`,
+		testUserID, childID,
+	).Scan(&gotBody); err != nil {
+		t.Fatalf("read completion comment body: %v", err)
+	}
+	if gotBody != resultBody {
+		t.Fatalf("inbox body = %q, want the final comment %q", gotBody, resultBody)
+	}
+}
+
+
+// TestDeliverToSubscriber_UnknownReasonIsDirect: 'reason' is an open vocabulary
+// (a new rule can add one without a migration touching this file). An
+// unrecognized reason must fall back to FULL delivery — silently dropping a
+// user's notifications is the worse failure.
+func TestDeliverToSubscriber_UnknownReasonIsDirect(t *testing.T) {
+	if !deliverToSubscriber("some_future_reason", "new_comment") {
+		t.Fatal("an unrecognized subscription reason must default to full delivery")
+	}
+}

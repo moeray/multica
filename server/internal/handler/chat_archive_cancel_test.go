@@ -1,11 +1,11 @@
 package handler
 
-// chat_archive_cancel_test.go — archiving a chat session deletes its channel
+// chat_archive_cancel_test.go — archiving a chat session retires its channel
 // binding but used to leave queued tasks claimable. ClaimAgentTask does not
 // read chat_session.status, so the daemon still ran the turn: runtime and
 // quota spent on a conversation the user closed, assistant messages written
 // into an archived chat, and the agent flipped back to 'working'. The binding
-// row is already gone by then, so the brief describes the run as a private web
+// is already retired by then, so the brief describes the run as a private web
 // chat, and the outbound senders — which resolve their destination through
 // that same row — have nowhere to deliver the answer.
 //
@@ -65,10 +65,10 @@ func TestArchivingAChannelBoundChatSessionCancelsItsQueuedTasks(t *testing.T) {
 		}
 	}
 
-	// The binding read that gates the cancel happens before the delete; the
-	// delete still has to run, or the channel keeps resolving to this session.
-	if f.bindingExists(t) {
-		t.Errorf("archived session kept its channel_chat_session_binding — inbound traffic would revive a read-only conversation")
+	// The binding read that gates the cancel happens before the retire; the
+	// retire still has to run, or the channel keeps resolving to this session.
+	if f.activeBindingExists(t) {
+		t.Errorf("archived session kept an ACTIVE channel_chat_session_binding — inbound traffic would revive a read-only conversation")
 	}
 
 	// Post-commit lifecycle. Each of these is something BroadcastCancelledTasks
@@ -84,6 +84,48 @@ func TestArchivingAChannelBoundChatSessionCancelsItsQueuedTasks(t *testing.T) {
 
 	if live := f.liveTaskTokens(t); live != 0 {
 		t.Errorf("cancelled task still has %d live task token(s) — the agent process can keep calling the API back for a turn that was cancelled", live)
+	}
+}
+
+// TestArchivingAHistoryOnlyChatSessionCancelsItsQueuedTasks covers the route
+// left behind after a binding switch: the session keeps only retired bindings,
+// but an in-flight task can still be running on that old route. The archive
+// path must still recognize it as channel-backed and cancel the task, and it
+// must leave the retired history alone rather than pruning it (MP-70: that
+// history is what still describes where this Chat came from).
+func TestArchivingAHistoryOnlyChatSessionCancelsItsQueuedTasks(t *testing.T) {
+	if testHandler == nil {
+		t.Skip("database not available")
+	}
+	f := newArchiveCancelFixture(t, "Archive Cancels History Only")
+	f.bindToChannel(t, "GROUP_ARCHIVE_HISTORY_ONLY")
+	if _, err := testPool.Exec(context.Background(), `
+		UPDATE channel_chat_session_binding SET retired_at = now() WHERE chat_session_id = $1
+	`, f.sessionID); err != nil {
+		t.Fatalf("retire binding: %v", err)
+	}
+
+	f.archive(t)
+
+	for _, tc := range []struct{ label, id string }{
+		{"queued", f.queuedTaskID},
+		{"running", f.runningTaskID},
+	} {
+		if status := f.taskStatus(t, tc.id); status != "cancelled" {
+			t.Fatalf("%s task status after archiving a history-only channel session = %q, want cancelled", tc.label, status)
+		}
+	}
+	if f.activeBindingExists(t) {
+		t.Errorf("archived session revived its retired channel binding as an active route")
+	}
+	if agentStatus := f.agentStatus(t); agentStatus != "idle" {
+		t.Errorf("agent status after archiving its only conversation = %q, want idle", agentStatus)
+	}
+	if seen := f.drainCancelledEvents(); len(seen) != 2 {
+		t.Errorf("task:cancelled emitted for %d of 2 tasks", len(seen))
+	}
+	if live := f.liveTaskTokens(t); live != 0 {
+		t.Errorf("cancelled task still has %d live task token(s)", live)
 	}
 }
 
@@ -433,11 +475,11 @@ func (f *archiveCancelFixture) liveTaskTokens(t *testing.T) int {
 	return n
 }
 
-func (f *archiveCancelFixture) bindingExists(t *testing.T) bool {
+func (f *archiveCancelFixture) activeBindingExists(t *testing.T) bool {
 	t.Helper()
 	var exists bool
 	if err := testPool.QueryRow(context.Background(),
-		`SELECT EXISTS (SELECT 1 FROM channel_chat_session_binding WHERE chat_session_id = $1)`,
+		`SELECT EXISTS (SELECT 1 FROM channel_chat_session_binding WHERE chat_session_id = $1 AND retired_at IS NULL)`,
 		f.sessionID).Scan(&exists); err != nil {
 		t.Fatalf("query chat session binding: %v", err)
 	}
@@ -529,6 +571,22 @@ func TestNoHistoryNoteNamesTheActualChannel(t *testing.T) {
 	}
 	if body.ChannelType != "wecom" {
 		t.Errorf("channel_type = %q, want wecom", body.ChannelType)
+	}
+
+	// A route switch leaves the source session with only a retired binding. It
+	// is still a channel conversation for history purposes: answering with the
+	// web-only note would tell the agent it is in a private chat.
+	if _, err := testPool.Exec(ctx, `
+		UPDATE channel_chat_session_binding SET retired_at = now() WHERE chat_session_id = $1
+	`, sessionID); err != nil {
+		t.Fatalf("retire binding: %v", err)
+	}
+	body = readNoHistoryResponse(t, sessionID)
+	if body.ChannelType != "wecom" {
+		t.Errorf("history-only session channel_type = %q, want wecom", body.ChannelType)
+	}
+	if strings.Contains(body.Note, "not connected to a chat channel") {
+		t.Errorf("a history-only WeCom session was told it is not on a channel: %q", body.Note)
 	}
 
 	// A binding read that fails for any reason other than "no such row" leaves

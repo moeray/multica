@@ -23,7 +23,13 @@ import { ActorAvatar } from "../../common/actor-avatar";
 import { AgentAvatarStack } from "../../agents/components/agent-avatar-stack";
 import { formatDuration } from "../../agents/components/agent-activity-hover-content";
 import { TranscriptButton } from "../../common/task-transcript";
-import { cancellationActorLabel, cancelReasonLabel, failureReasonLabel } from "../../agents/components/tabs/task-failure";
+import {
+  cancellationActorLabel,
+  cancelReasonLabel,
+  cleanupWarningLabel,
+  failureReasonLabel,
+  hasCleanupWarning,
+} from "../../agents/components/tabs/task-failure";
 import { IssueSidebarCollapsible, IssueSidebarSectionHeader } from "./issue-sidebar-section";
 import { useT } from "../../i18n";
 import { compareActiveIssueTasks } from "./active-task-order";
@@ -536,6 +542,7 @@ function PastRow({ task, issueId, showIssue = false }: { task: AgentTask; issueI
     task.status === "failed"
       ? failureReasonLabel(task.failure_reason, tAgents)
       : cancelReasonLabel(task, tAgents);
+  const cleanupLabel = hasCleanupWarning(task) ? cleanupWarningLabel(tAgents) : null;
   const cancellationLabel = cancellationActorLabel(task, tAgents);
   // Hovering the status mark reveals the localized reason, never the raw
   // `task.error`. That field is operator-facing English prose the daemon and
@@ -546,7 +553,7 @@ function PastRow({ task, issueId, showIssue = false }: { task: AgentTask; issueI
   // in the transcript's Run details.
   const statusTitle = cancellationLabel
     ? [cancellationLabel, failureLabel].filter(Boolean).join(" · ")
-    : failureLabel ?? label;
+    : [cleanupLabel, failureLabel].filter(Boolean).join(" · ") || label;
 
   // A run that ended normally is one line: trigger, status, cost. Agent,
   // duration, usage and model live in the tooltip and the Runs dialog. Only a
@@ -554,9 +561,9 @@ function PastRow({ task, issueId, showIssue = false }: { task: AgentTask; issueI
   // detail that changes what the reader does next.
   const usage = summarizeTaskUsage(task.usage);
   const agentName = task.agent_id ? getActorName("agent", task.agent_id) : null;
-  const reason = cancellationLabel
+  const reason = cleanupLabel ?? (cancellationLabel
     ? [cancellationLabel, failureLabel].filter(Boolean).join(" · ")
-    : failureLabel;
+    : failureLabel);
   const duration = task.started_at && task.completed_at
     ? formatAgentTime((new Date(task.completed_at).getTime() - new Date(task.started_at).getTime()) / 1000, "0s")
     : null;
@@ -602,7 +609,7 @@ function PastRow({ task, issueId, showIssue = false }: { task: AgentTask; issueI
                 <span className="text-faint-foreground"> · </span>
               </>
             )}
-            <span className={task.status === "failed" ? "text-destructive" : undefined}>{reason}</span>
+            <span className={task.status === "failed" ? "text-destructive" : cleanupLabel ? "text-warning" : undefined}>{reason}</span>
           </p>
         )}
       </div>

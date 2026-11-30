@@ -73,6 +73,8 @@
     "failed_after": "Échec après {{elapsed}}",
     "finished_in": "Terminé en {{elapsed}}",
     "no_response": "L'agent a terminé ce tour sans réponse textuelle.",
+    "review_result_passed": "Revue approuvée",
+    "review_result_failed": "Revue refusée",
     "failure": {
       "agent_error": "L'agent a rencontré une erreur et n'a pas pu terminer sa réponse. Veuillez réessayer.",
       "timeout": "L'agent a mis trop de temps et s'est arrêté avant de terminer. Réessayez, ou découpez votre demande en étapes plus courtes.",
@@ -265,6 +267,48 @@
     "row_actions_aria": "Actions de discussion",
     "wakeup_preview": "Revenu faire le point",
     "wakeup_active": "Attend pour faire le point"
+  },
+  "channel": {
+    "feishu": "Feishu",
+    "current": "Actuel",
+    "historical": "Historique",
+    "current_binding": "Liaison actuelle",
+    "historical_session": "Session historique",
+    "change_binding": "Changer de discussion liée",
+    "binding_dialog": {
+      "description": "Les nouveaux messages Feishu arriveront dans la discussion choisie. L’actuelle reste disponible dans l’historique et les réponses en cours gardent leur route d’origine.",
+      "list_aria": "Discussions actives de cet agent",
+      "conflict": "Déjà liée",
+      "empty": "Aucune autre discussion active pour cet agent.",
+      "cancel": "Annuler",
+      "confirm": "Changer la liaison",
+      "switching": "Changement...",
+      "conflict_error": "Cette discussion a déjà une liaison active, ou la route Feishu vient de changer. Réessayez.",
+      "forbidden_error": "Vous ne pouvez pas modifier cette liaison Feishu.",
+      "not_found_error": "Cette discussion n’est plus disponible.",
+      "generic_error": "Impossible de changer la liaison. Réessayez."
+    },
+    "rebind": "Relier la discussion",
+    "rebind_dialog": {
+      "description": "Cette discussion était utilisée via Feishu. La relier fait à nouveau arriver les messages Feishu ici.",
+      "confirm": "Relier",
+      "rebinding": "Liaison...",
+      "cancel": "Annuler",
+      "conflict_error": "Cette conversation Feishu est maintenant liée à une autre discussion. Ouvrez-la et utilisez « Changer de discussion liée » pour la ramener ici.",
+      "forbidden_error": "Vous ne pouvez pas modifier cette liaison.",
+      "not_found_error": "Cette discussion n'est plus disponible.",
+      "generic_error": "Impossible de relier cette discussion. Réessayez.",
+      "unavailable_title": "Liaison impossible à restaurer",
+      "unavailable": "Une ancienne version a supprimé la liaison Feishu de cette discussion : la conversation Feishu d'origine n'est plus enregistrée. Envoyez un message à l'agent dans Feishu, puis utilisez « Changer de discussion liée » sur la nouvelle discussion pour la ramener ici.",
+      "close": "Compris"
+    },
+    "archive_binding": {
+      "title": "Archiver et déconnecter Feishu ?",
+      "description": "Cette discussion reçoit actuellement les messages Feishu. L'archivage les interrompt ; désarchivez-la puis reliez-la pour la restaurer.",
+      "cancel": "Annuler",
+      "confirm": "Archiver",
+      "archiving": "Archivage..."
+    }
   },
   "header": {
     "agent_settings": "Paramètres de l'agent",

@@ -4030,6 +4030,42 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 			}
 		}
 
+		// Mirrored assistant rows this turn was stamped with at enqueue
+		// (MP-68). They are not part of the input batch — no turn produced
+		// them — so they are read separately and shipped as their own field;
+		// folding them into ChatMessage would present another agent's review
+		// as the member's words. A read failure fails the claim closed like the
+		// input load above: dropping them silently would leave the run with a
+		// hole exactly where the member is likely to point ("刚才那条评审结果").
+		contextMessages, contextErr := h.Queries.ListChatContextMessagesForTask(r.Context(), db.ListChatContextMessagesForTaskParams{
+			ChatSessionID: cs.ID,
+			ContextTaskID: task.ID,
+		})
+		if contextErr != nil {
+			slog.Error("chat claim: load injected context messages failed; preserving task for redelivery",
+				"task_id", uuidToString(task.ID),
+				"chat_session_id", uuidToString(cs.ID),
+				"error", contextErr)
+			return resp, deliveredCommentIDs, issueSnapshot, agentSkillCount, builtinSkillCount, &claimBuildFailure{
+				outcome: "error_chat_context_load",
+				status:  http.StatusInternalServerError,
+				message: "failed to load chat context messages",
+			}
+		}
+		for _, msg := range contextMessages {
+			entry := ChatContextMessage{
+				ID:          uuidToString(msg.ID),
+				MessageKind: msg.MessageKind,
+				Content:     msg.Content,
+				CreatedAt:   timestampToString(msg.CreatedAt),
+			}
+			if msg.ReviewPassed.Valid {
+				passed := msg.ReviewPassed.Bool
+				entry.ReviewPassed = &passed
+			}
+			resp.ChatContextMessages = append(resp.ChatContextMessages, entry)
+		}
+
 		// Fail closed: a task-owned direct task that resolves to no user text
 		// (and is not the agent's proactive intro) must never dispatch an
 		// empty prompt. The send path creates the owning user message in the
@@ -4086,6 +4122,7 @@ func (h *Handler) buildClaimedTaskResponse(r *http.Request, task *db.AgentTaskQu
 
 		resp.AutopilotID = uuidToString(run.AutopilotID)
 		resp.AutopilotSource = run.Source
+		resp.AutopilotExecutionMode = ap.ExecutionMode
 		if run.TriggerPayload != nil {
 			resp.AutopilotTriggerPayload = json.RawMessage(run.TriggerPayload)
 		}
@@ -5033,7 +5070,8 @@ type TaskCompleteRequest struct {
 	SessionID string `json:"session_id"` // Claude session ID for future resumption
 	WorkDir   string `json:"work_dir"`   // working directory used during execution
 	// DurableWorkDir is the configured project directory that replaces a
-	// disposable task worktree after the daemon confirms the worktree is gone.
+	// disposable task worktree once the daemon has delivered the run. Cleanup
+	// residue may remain, but the branch and commit are already durable.
 	DurableWorkDir string `json:"durable_work_dir,omitempty"`
 	// BranchName is the branch this run delivered its work on. Worktree-mode
 	// local_directory tasks never touch the user's working copy, so this is the
@@ -5048,6 +5086,10 @@ type TaskCompleteRequest struct {
 	// to report" — this says "never hand this id to a later run". Older
 	// daemons omit it, which is exactly the pre-fix behaviour.
 	RetiredSessionID string `json:"retired_session_id,omitempty"`
+	// CleanupWarning is set when the run delivered its work but the
+	// disposable task worktree could not be fully removed. It is a warning,
+	// not a failure: the task still completes.
+	CleanupWarning string `json:"cleanup_warning,omitempty"`
 }
 
 // sanitizeTaskCompleteRequest / sanitizeTaskFailRequest scrub every
@@ -5065,6 +5107,7 @@ func sanitizeTaskCompleteRequest(req *TaskCompleteRequest) {
 	req.DurableWorkDir = util.SanitizeTextForPostgres(req.DurableWorkDir)
 	req.BranchName = util.SanitizeTextForPostgres(req.BranchName)
 	req.RetiredSessionID = util.SanitizeTextForPostgres(req.RetiredSessionID)
+	req.CleanupWarning = util.SanitizeTextForPostgres(req.CleanupWarning)
 }
 
 func sanitizeTaskFailRequest(req *protocol.TaskFailRequest) {
@@ -5155,6 +5198,7 @@ func (h *Handler) CompleteTask(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.emitIssueExecutedOnFirstCompletion(r, task)
+	h.TaskService.RecordWorktreeCleanupWarning(r.Context(), *task, req.CleanupWarning)
 
 	// MUL-4195: guarantee at-least-once processing. If a member posted a
 	// deliberate comment while this run was executing (or one was merged into

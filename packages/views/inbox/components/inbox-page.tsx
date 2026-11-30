@@ -71,6 +71,7 @@ import {
   ArrowLeft,
   AlarmClock,
 } from "@multica/ui/icons";
+import { BellRing } from "lucide-react";
 import type { InboxItem } from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";
 import { IconButton } from "@multica/ui/components/common/icon-button";
@@ -131,6 +132,7 @@ import {
 import { useInboxIssuePrefetch } from "./use-inbox-issue-prefetch";
 import { useInboxShortcut } from "./use-inbox-shortcut";
 import { InboxAppRequest } from "../../common/app-requests";
+import { InboxLarkNotificationDialog } from "./inbox-lark-notification-dialog";
 import { useT } from "../../i18n";
 import { useLimitRecoveryPrompt } from "../../modals/use-limit-recovery-prompt";
 
@@ -162,6 +164,7 @@ export function InboxPage() {
   // filter, so turning the filter on over a non-matching row still filters
   // it out; it only holds for the agent state it was pinned under.
   const pinnedAgentRef = useRef<{ key: string; agent: InboxAgentFilter } | null>(null);
+  const [notificationSettingsOpen, setNotificationSettingsOpen] = useState(false);
 
   // Follow the URL when it changes (a navigation, or an issue's bar moving on
   // to the next notification) in the same render, so no effect acts on the
@@ -867,6 +870,7 @@ export function InboxPage() {
 
   // A phone's list header: the Inbox's tabs, as the Work panel's section has them.
   const listHeader = (
+    <>
     <PanelHeader
       as="h1"
       title={
@@ -926,10 +930,20 @@ export function InboxPage() {
             <ListChecks className="h-4 w-4" />
             {t(($) => $.menu.archive_completed)}
           </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onClick={() => setNotificationSettingsOpen(true)}>
+            <BellRing className="h-4 w-4" />
+            {t(($) => $.notifications.menu)}
+          </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
       )}
     </PanelHeader>
+    <InboxLarkNotificationDialog
+      open={notificationSettingsOpen}
+      onOpenChange={setNotificationSettingsOpen}
+    />
+    </>
   );
 
   const liveLoadFailed = (

@@ -8,6 +8,7 @@ import { Virtuoso, type Components, type VirtuosoHandle } from "react-virtuoso";
 import { cn } from "@multica/ui/lib/utils";
 import { Skeleton } from "@multica/ui/components/ui/skeleton";
 import { Button } from "@multica/ui/components/ui/button";
+import { Badge } from "@multica/ui/components/ui/badge";
 import {
   Collapsible,
   CollapsibleContent,
@@ -26,6 +27,7 @@ import {
   ArrowUpRight,
   RotateCw,
 } from "@multica/ui/icons";
+import { CheckCircle2, XCircle } from "lucide-react";
 import { CopyCheckIcon } from "@multica/ui/components/common/copy-check-icon";
 import { TruncatedTooltip } from "@multica/ui/components/common/truncated-tooltip";
 import { useScrollFade } from "@multica/ui/hooks/use-scroll-fade";
@@ -316,7 +318,11 @@ export function ChatMessageList({
   // a visible bubble.
   const renderItems: ChatRenderItem[] = useMemo(() => {
     const items: ChatRenderItem[] = messages
-      .filter((message) => message.message_kind !== "onboarding_kickoff")
+      .filter(
+        (message) =>
+          message.message_kind !== "onboarding_kickoff" &&
+          message.message_kind !== "autopilot_kickoff",
+      )
       .map((message) => ({
         key: messageRowKey(message),
         kind: "message" as const,
@@ -743,6 +749,10 @@ function AssistantMessage({
 
   return (
     <div className="w-full space-y-1.5">
+      {message?.message_kind === "review_result" &&
+      message.review_passed != null ? (
+        <ReviewResultBadge passed={message.review_passed} />
+      ) : null}
       {timeline.length > 0 && (
         <TimelineView
           items={timeline}
@@ -990,8 +1000,30 @@ function NoResponseNotice() {
   );
 }
 
-// Inline footer row beneath the assistant reply: "Replied in 38s · 2:32 PM ·
-// [Copy]". Action icons live here (not as a hover-floating overlay) so they're
+function ReviewResultBadge({ passed }: { passed: boolean }) {
+  const { t } = useT("chat");
+  const Icon = passed ? CheckCircle2 : XCircle;
+  return (
+    <Badge
+      variant="outline"
+      className={
+        passed
+          ? "border-success/30 bg-success/10 text-success"
+          : "border-destructive/30 bg-destructive/10 text-destructive"
+      }
+    >
+      <Icon aria-hidden="true" />
+      {t(($) =>
+        passed
+          ? $.message_list.review_result_passed
+          : $.message_list.review_result_failed,
+      )}
+    </Badge>
+  );
+}
+
+// Inline footer row beneath the assistant reply: "Replied in 38s · [Copy]".
+// Action icons live here (not as a hover-floating overlay) so they're
 // discoverable on first read and don't shift content. Buttons stay quiet
 // (muted) until hover. Copy is suppressed during streaming because the
 // final text is still being appended.

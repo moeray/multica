@@ -23,7 +23,24 @@ export function actorFilterValue(type: string, id: string): string {
   return `${type}:${id}`;
 }
 
-const MODES = ["create_issue", "run_only"] as const;
+const COLUMN_KEYS: AutopilotColumnKey[] = [
+  "assignee",
+  "trigger",
+  "lastRun",
+  "nextRun",
+  "mode",
+  "creator",
+  "created",
+];
+
+const SORT_FIELDS: AutopilotSortField[] = [
+  "name",
+  "lastRun",
+  "nextRun",
+  "created",
+];
+
+const MODES = ["create_issue", "run_only", "message"] as const;
 const TRIGGER_KINDS = ["schedule", "webhook", "api"] as const;
 
 export function countActiveFilterDimensions(

@@ -582,6 +582,9 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 	// connection of its own outside the per-installation supervisor. The Router
 	// is the single shared inbound handler injected into every Channel.
 	channelRegistry := channel.NewRegistry()
+	h.AgentMessages = service.NewAgentMessageService(
+		queries, bus, channel.NewMessageSender(channelRegistry, queries), signupConfig.AppURL,
+	)
 	channelRouter := engine.NewRouter(h.IssueService, h.TaskService, queries, engine.RouterConfig{
 		Logger: slog.Default(), Lifecycle: h,
 	})
@@ -668,6 +671,8 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					h.DeclareChannelFileDelivery(string(channel.TypeFeishu))
 				}
 				patcher.Register(bus)
+				h.LarkPatcher = patcher
+				h.LarkInboxDestinations = lark.NewInboxDestinationService(cs, installSvc, larkClient, lark.InboxDestinationConfig{Logger: slog.Default()})
 
 				// Typing indicator: shows a "processing" reaction on the user's
 				// message while the agent is working. Terminal cleanup has its own
@@ -2073,6 +2078,15 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					// terminal failure.
 					r.Post("/lark/install/begin", h.BeginLarkInstall)
 					r.Get("/lark/install/{sessionId}/status", h.GetLarkInstallStatus)
+					// Explicit per-member inbox notification destination.
+					// The source item is always an inbox row; these routes
+					// only decide where that member's items are mirrored.
+					r.Get("/lark/inbox", h.GetLarkInboxSettings)
+					r.Put("/lark/inbox", h.SetLarkInboxDestination)
+					r.Delete("/lark/inbox", h.DisableLarkInboxDestination)
+					r.Post("/lark/inbox/test", h.TestLarkInboxDestination)
+					r.Post("/lark/inbox/install/begin", h.BeginLarkInboxInstall)
+					r.Post("/lark/inbox/deliveries/{deliveryId}/retry", h.RetryLarkInboxDelivery)
 				})
 
 				// Slack integration (MUL-3666). Same admin/member split as
@@ -2788,6 +2802,10 @@ func NewRouterWithOptions(pool *pgxpool.Pool, hub *realtime.Hub, bus *events.Bus
 					r.Patch("/", h.UpdateChatSession)
 					r.Patch("/pin", h.SetChatSessionPinned)
 					r.Patch("/archive", h.SetChatSessionArchived)
+					r.Put("/channel-binding", h.SwitchChatSessionChannelBinding)
+					// Reattach this Chat to the external conversation it came
+					// from, after an archive retired that route (MP-70).
+					r.Post("/channel-binding", h.AttachChatSessionChannelBinding)
 					r.Delete("/", h.DeleteChatSession)
 					r.Post("/messages", h.SendChatMessage)
 					r.Post("/onboarding", h.StartMikaOnboarding)
