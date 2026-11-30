@@ -699,7 +699,7 @@ function LiveTaskRow({
           <span className={cn("shrink-0", issue && "font-mono")}>
             {issue?.identifier ?? sourceFallback ?? sourceLabel}
           </span>
-          <span aria-hidden="true">路</span>
+          <Sep />
           <span className={cn("truncate", cfg.color)}>{statusLabel}</span>
         </div>
         <div className="flex min-w-0">
@@ -876,7 +876,7 @@ const RecentTaskRow = memo(function RecentTaskRow({
 function Sep() {
   // mx-1 puts visible whitespace around the dot; without it inline JSX
   // collapses neighbouring tokens into one word at a glance.
-  return <span className="mx-1 text-faint-foreground">路</span>;
+  return <span className="mx-1 text-faint-foreground" aria-hidden="true">{String.fromCharCode(183)}</span>;
 }
 
 function taskStatusLabel(status: AgentTask["status"], t: AgentsT): string {

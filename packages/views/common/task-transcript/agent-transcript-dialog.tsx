@@ -28,8 +28,8 @@ import {
   Info,
   Coins,
   GitBranch,
+  TriangleAlert,
 } from "@multica/ui/icons";
-import { TriangleAlert } from "lucide-react";
 import { cn } from "@multica/ui/lib/utils";
 import { useIsMobile } from "@multica/ui/hooks/use-mobile";
 import { copyText } from "@multica/ui/lib/clipboard";

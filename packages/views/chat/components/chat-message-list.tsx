@@ -26,8 +26,9 @@ import {
   AlertTriangle,
   ArrowUpRight,
   RotateCw,
+  CheckCircle2,
+  XCircle,
 } from "@multica/ui/icons";
-import { CheckCircle2, XCircle } from "lucide-react";
 import { CopyCheckIcon } from "@multica/ui/components/common/copy-check-icon";
 import { TruncatedTooltip } from "@multica/ui/components/common/truncated-tooltip";
 import { useScrollFade } from "@multica/ui/hooks/use-scroll-fade";

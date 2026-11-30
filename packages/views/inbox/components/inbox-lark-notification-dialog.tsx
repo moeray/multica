@@ -11,7 +11,7 @@ import {
   Loader2,
   Send,
   Unplug,
-} from "lucide-react";
+} from "@multica/ui/icons";
 import { Button } from "@multica/ui/components/ui/button";
 import {
   Dialog,

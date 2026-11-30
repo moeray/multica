@@ -70,8 +70,8 @@ import {
   ListChecks,
   ArrowLeft,
   AlarmClock,
+  BellRing,
 } from "@multica/ui/icons";
-import { BellRing } from "lucide-react";
 import type { InboxItem } from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";
 import { IconButton } from "@multica/ui/components/common/icon-button";
