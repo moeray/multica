@@ -11,6 +11,7 @@ import (
 	_ "image/png"
 	"io"
 	"math"
+	"strings"
 )
 
 type Size struct {
@@ -53,6 +54,16 @@ func ReadDimensionsFrom(file io.ReadSeeker, maxBytes int) (Size, bool, error) {
 	}
 	size, ok := Dimensions(buf[:n])
 	return size, ok, nil
+}
+
+// ReadImageDimensionsFrom reads dimensions only for image content types.
+// Non-image uploads return immediately without touching the reader, so they do
+// not pay the bounded header read.
+func ReadImageDimensionsFrom(file io.ReadSeeker, contentType string, maxBytes int) (Size, bool, error) {
+	if !strings.HasPrefix(contentType, "image/") {
+		return Size{}, false, nil
+	}
+	return ReadDimensionsFrom(file, maxBytes)
 }
 
 // JPEGOrientation returns the EXIF orientation (1-8) of a JPEG, or 1 when the
