@@ -33,6 +33,7 @@ param(
     [string]$ArtifactPath,
     [string]$RepoRoot,
     [string]$BaselineJson,
+    [switch]$AllowGuard,
     [switch]$NoGoGate
 )
 
@@ -66,7 +67,7 @@ function Write-Mp899Utf8File {
 function Write-Mp899Log {
     param([Parameter(Mandatory)][string]$Name, [AllowEmptyString()][string]$Text)
     if (-not $EvidenceDir) { return }
-    Write-Mp899Utf8File -Path (Join-Path $EvidenceDir $Name) -Text $Text
+    Write-Mp899Utf8File -Path (Join-Path $EvidenceDir $Name) -Text (Get-Mp899RedactedText $Text)
 }
 
 function Fail-Mp899 {
@@ -79,6 +80,20 @@ function Get-Mp899RedactedDsn {
     param([AllowEmptyString()][string]$Raw)
     if ([string]::IsNullOrWhiteSpace($Raw)) { return '' }
     return [regex]::Replace($Raw, '://[^/\s]+@', '://***:***@')
+}
+
+function Get-Mp899RedactedText {
+    param([AllowEmptyString()][string]$Text)
+    if ([string]::IsNullOrEmpty($Text)) { return $Text }
+    $redacted = [regex]::Replace($Text, '://[^/\s]+@', '://***:***@')
+    $redacted = [regex]::Replace($redacted, '(?i)(PGPASSWORD|password)\s*=\s*[^\s;]+', '$1=***')
+    foreach ($key in @('MP880_PROD_DUMP_URL', 'MP880_CLONE_ADMIN_URL', 'MP880_TEST_DATABASE_URL', 'MP880_DOWN_DATABASE_URL', 'DATABASE_URL')) {
+        $value = [Environment]::GetEnvironmentVariable($key)
+        if (-not [string]::IsNullOrWhiteSpace($value)) {
+            $redacted = $redacted.Replace($value, '<redacted>')
+        }
+    }
+    return $redacted
 }
 
 function Test-Mp899CloneOkValue {
@@ -347,6 +362,8 @@ function Get-Mp899DsnConnInfo {
     if ([string]::IsNullOrWhiteSpace($Raw)) { $result.Reason = 'empty'; return $result }
     try { $u = [uri]$Raw } catch { $result.Reason = 'uri'; return $result }
     if ($u.Scheme -notin @('postgres', 'postgresql')) { $result.Reason = 'scheme'; return $result }
+    if ([string]::IsNullOrWhiteSpace($u.Host)) { $result.Reason = 'host'; return $result }
+    if (-not [string]::IsNullOrEmpty($u.Fragment)) { $result.Reason = 'fragment'; return $result }
     if ($u.Host.Contains(',')) { $result.Reason = 'multi-host'; return $result }
     if ([string]::IsNullOrEmpty($u.UserInfo)) { $result.Reason = 'userinfo'; return $result }
     $parts = $u.UserInfo.Split(':', 2)
@@ -515,7 +532,7 @@ function Invoke-Mp899PgTool {
     } elseif ($Tool -eq 'psql.exe') {
         $args += @('-h', $c.Host, '-p', "$($c.Port)", '-U', $c.User, '-d', $db, '-w')
     } else {
-        $args += @('-h', $c.Host, '-p', "$($c.Port)", '-U', $c.User)
+        $args += @('-h', $c.Host, '-p', "$($c.Port)", '-U', $c.User, '-w')
         if ($db) { $args += $db }
     }
     $args += $ExtraArgs
@@ -607,6 +624,12 @@ function Install-Mp899TestHarness {
     if ($srcHash -ne $dstHash) {
         Fail-Mp899 21 "test harness hash mismatch: $srcHash != $dstHash"
     }
+    Write-Mp899Log -Name 'test-harness.json' -Text (@{
+        source = $TestSource
+        destination = $dest
+        source_sha256 = $srcHash
+        destination_sha256 = $dstHash
+    } | ConvertTo-Json)
     return [pscustomobject]@{ Dest = $dest; SourceHash = $srcHash; DestHash = $dstHash }
 }
 
@@ -669,6 +692,13 @@ function Remove-Mp899MonitorSource {
     if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Force -Recurse }
 }
 
+function Get-Mp899MonitorEnv {
+    param([Parameter(Mandatory)][string]$Dsn)
+    $envMap = Get-Mp899BaseEnv
+    $envMap['MP880_TEST_DATABASE_URL'] = $Dsn
+    return $envMap
+}
+
 function Start-Mp899Monitor {
     param(
         [Parameter(Mandatory)][string]$Binary,
@@ -684,7 +714,11 @@ function Start-Mp899Monitor {
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
     $psi.CreateNoWindow = $true
-    $psi.EnvironmentVariables['MP880_TEST_DATABASE_URL'] = $Dsn
+    $psi.EnvironmentVariables.Clear()
+    $monitorEnv = Get-Mp899MonitorEnv -Dsn $Dsn
+    foreach ($key in $monitorEnv.Keys) {
+        $psi.EnvironmentVariables[$key] = [string]$monitorEnv[$key]
+    }
     $process = New-Object System.Diagnostics.Process
     $process.StartInfo = $psi
     [void]$process.Start()
@@ -918,6 +952,10 @@ function Assert-Mp899Artifact {
     if ($null -eq $actual) { Fail-Mp899 2 "cannot hash artifact $Path" }
     $actual = ($actual -join '').Trim()
     if ($expected -ne $actual) { Fail-Mp899 2 "artifact blob mismatch: expected $expected, got $actual" }
+    $running = (& git hash-object $PSCommandPath 2>$null)
+    if ($null -eq $running) { Fail-Mp899 2 'cannot hash running script' }
+    $running = ($running -join '').Trim()
+    if ($running -ne $expected) { Fail-Mp899 2 "running script is not the approved artifact: $running != $expected" }
     $bytes = (Get-Item -LiteralPath $Path).Length
     $sha256 = (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash
     Write-Mp899Log -Name 'artifact.json' -Text (@{
@@ -1024,7 +1062,9 @@ function Invoke-Mp899StaticSelfTest {
         'postgresql://u:p@10.0.0.1:5432/postgres?sslmode=disable',
         'postgresql://u:p@127.0.0.1:5432/multica_mp880?sslmode=disable',
         'postgresql://u@127.0.0.1:5432/postgres?sslmode=disable',
-        'postgresql://u:p@127.0.0.1:5432/postgres?sslmode=verify-full'
+        'postgresql://u:p@127.0.0.1:5432/postgres?sslmode=verify-full',
+        'postgresql://u:p@127.0.0.1:5432/postgres?sslmode=disable#frag',
+        'postgresql:///postgres?sslmode=disable'
     )) {
         if ((Test-Mp899AdminDsn $dsn).Ok) { $failures++; Write-Host ("FAIL admin reject accepted: {0}" -f (Get-Mp899RedactedDsn $dsn)) }
     }
@@ -1064,6 +1104,27 @@ function Invoke-Mp899StaticSelfTest {
         $got = Get-Mp899NormalizedEndpoint -HostName $case.H -Port $case.P
         if ($got -ne $case.Want) { $failures++; Write-Host ("FAIL endpoint {0} got {1}" -f $case.H, $got) }
     }
+    $redactionInput = 'postgres://user:pass@db.example:5432/multica?sslmode=require password=supersecret'
+    $redactionOutput = Get-Mp899RedactedText $redactionInput
+    if ($redactionOutput -match 'user:pass|supersecret') {
+        $failures++
+        Write-Host 'FAIL log redaction'
+    }
+    $logDir = Join-Path ([System.IO.Path]::GetTempPath()) ('mp899-log-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $logDir | Out-Null
+    $oldEvidence = $script:EvidenceDir
+    try {
+        $script:EvidenceDir = $logDir
+        Write-Mp899Log -Name 'redaction.log' -Text $redactionInput
+        $logText = [System.IO.File]::ReadAllText((Join-Path $logDir 'redaction.log'), $script:Utf8NoBom)
+        if ($logText -match 'user:pass|supersecret') {
+            $failures++
+            Write-Host 'FAIL log file redaction'
+        }
+    } finally {
+        $script:EvidenceDir = $oldEvidence
+        Remove-Item -LiteralPath $logDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 
     $saved = @{}
     foreach ($key in @('MP880_PROD_DUMP_URL', 'MP880_CLONE_ADMIN_URL', 'PGPASSWORD', 'PGHOST', 'PGPORT', 'PGUSER', 'PGDATABASE', 'PGPASSFILE', 'PGSSLROOTCERT')) {
@@ -1092,6 +1153,45 @@ function Invoke-Mp899StaticSelfTest {
             [Environment]::SetEnvironmentVariable($key, $saved[$key], 'Process')
         }
     }
+    $monitorEnv = Get-Mp899MonitorEnv -Dsn 'postgres://u:p@127.0.0.1:5432/multica_mp880?sslmode=disable'
+    foreach ($key in @('MP880_PROD_DUMP_URL', 'MP880_CLONE_ADMIN_URL', 'PGPASSWORD', 'PGHOST', 'PGPORT', 'PGUSER', 'PGDATABASE', 'PGSSLROOTCERT')) {
+        if ($monitorEnv.ContainsKey($key)) {
+            $failures++
+            Write-Host ("FAIL monitor env contains {0}" -f $key)
+        }
+    }
+    if (-not $monitorEnv.ContainsKey('PGPASSFILE')) {
+        $failures++
+        Write-Host 'FAIL monitor env missing controlled PGPASSFILE'
+    }
+    $dryRun = [pscustomobject]@{
+        created_at = '2026-12-02T00:00:00Z'
+        databases = @('multica_mp880', 'multica_mp880_replay')
+    }
+    $approvalBody = 'APPROVE DROP multica_mp880 multica_mp880_replay'
+    $approvalBase = [pscustomobject]@{
+        id = 'test-approval-id'
+        issue_id = '01a22daf-8a2f-7637-927d-69484ffd453a'
+        author_id = '70965e4d-2761-4e77-928a-6370061cb3ee'
+        created_at = '2026-12-02T00:01:00Z'
+        body = $approvalBody
+        body_sha256 = (Get-Mp899Sha256Text $approvalBody)
+    }
+    $approvalCases = @(
+        @{ A = $approvalBase; D = $dryRun; N = @('multica_mp880', 'multica_mp880_replay'); WantErrors = $false },
+        @{ A = [pscustomobject]@{ id = 'x'; issue_id = '01a22daf-8a2f-7637-927d-69484ffd453a'; author_id = '70965e4d-2761-4e77-928a-6370061cb3ee'; created_at = '2026-12-02T00:01:00Z'; body = 'Owner allows creating multica_mp880 and multica_mp880_replay'; body_sha256 = (Get-Mp899Sha256Text 'Owner allows creating multica_mp880 and multica_mp880_replay') }; D = $dryRun; N = @('multica_mp880', 'multica_mp880_replay'); WantErrors = $true },
+        @{ A = [pscustomobject]@{ id = 'x'; issue_id = '01a22daf-8a2f-7637-927d-69484ffd453a'; author_id = '70965e4d-2761-4e77-928a-6370061cb3ee'; created_at = '2026-12-02T00:01:00Z'; body = 'DO NOT APPROVE DROP multica_mp880 multica_mp880_replay'; body_sha256 = (Get-Mp899Sha256Text 'DO NOT APPROVE DROP multica_mp880 multica_mp880_replay') }; D = $dryRun; N = @('multica_mp880', 'multica_mp880_replay'); WantErrors = $true },
+        @{ A = [pscustomobject]@{ id = 'x'; issue_id = '01a22daf-8a2f-7637-927d-69484ffd453a'; author_id = '70965e4d-2761-4e77-928a-6370061cb3ee'; created_at = ''; body = $approvalBody; body_sha256 = (Get-Mp899Sha256Text $approvalBody) }; D = $dryRun; N = @('multica_mp880', 'multica_mp880_replay'); WantErrors = $true },
+        @{ A = [pscustomobject]@{ id = 'x'; issue_id = '01a22daf-8a2f-7637-927d-69484ffd453a'; author_id = '70965e4d-2761-4e77-928a-6370061cb3ee'; created_at = '2026-12-02T00:01:00Z'; body = $approvalBody; body_sha256 = 'bad' }; D = $dryRun; N = @('multica_mp880', 'multica_mp880_replay'); WantErrors = $true },
+        @{ A = $approvalBase; D = [pscustomobject]@{ created_at = '2026-12-02T00:00:00Z'; databases = @('multica_mp880') }; N = @('multica_mp880', 'multica_mp880_replay'); WantErrors = $true }
+    )
+    foreach ($case in $approvalCases) {
+        $got = @(Test-Mp899ApprovalDocument -Approval $case.A -DryRun $case.D -Names $case.N)
+        if (($got.Count -gt 0) -ne $case.WantErrors) {
+            $failures++
+            Write-Host ("FAIL approval case errors={0}" -f ($got -join ','))
+        }
+    }
     $syntheticBefore = @(
         [pscustomobject]@{ datname = 'clone'; sessions = 10; numbackends = 2; stats_reset = '2026-01-01T00:00:00Z' },
         [pscustomobject]@{ datname = 'multica'; sessions = 5; numbackends = 1; stats_reset = '2026-01-01T00:00:00Z' }
@@ -1114,7 +1214,7 @@ function Invoke-Mp899StaticSelfTest {
         if (Test-Path -LiteralPath $beforePath) { Remove-Item -LiteralPath $beforePath -Force }
         if (Test-Path -LiteralPath $afterPath) { Remove-Item -LiteralPath $afterPath -Force }
     }
-    Write-Host ("SUMMARY accept={0} reject={1} clone_ok={2} suffix={3} exact={4} admin={5} prod={6} endpoint={7} env={8} stats_reset={9} failures={10}" -f $accept.Count, $reject.Count, $cloneOkCases.Count, $suffixCases.Count, $exactCases.Count, 1, 1, $endpointCases.Count, 1, 1, $failures)
+    Write-Host ("SUMMARY accept={0} reject={1} clone_ok={2} suffix={3} exact={4} admin={5} prod={6} endpoint={7} env={8} monitor_env={9} approval={10} redaction={11} log_file={12} stats_reset={13} failures={14}" -f $accept.Count, $reject.Count, $cloneOkCases.Count, $suffixCases.Count, $exactCases.Count, 1, 1, $endpointCases.Count, 1, 1, $approvalCases.Count, 1, 1, 1, $failures)
     if ($failures -ne 0) { exit 1 }
     exit 0
 }
@@ -1244,6 +1344,8 @@ function Invoke-Mp899TestList {
                 -EnvMap @{
                     'MP880_CLONE_OK' = '1'
                     'MP880_TEST_DATABASE_URL' = $target.RawDsn
+                    'MP899_TARGET' = 'Up'
+                    'MP899_EXPECTED_DATABASE' = $target.Database
                     'PGOPTIONS' = $null
                     'PGSERVICE' = $null
                     'PGSERVICEFILE' = $null
@@ -1273,11 +1375,8 @@ function Invoke-Mp899Preflight {
     )
     [void](Assert-Mp899Worktree -UpgradeWorktree $UpgradeWorktree)
     $targetName = Resolve-Mp899TargetName
-    if ($Phase -eq 'post' -and $null -eq $BaselineJson) {
+    if ($Phase -eq 'post' -and [string]::IsNullOrWhiteSpace($BaselineJson)) {
         $BaselineJson = Join-Path $EvidenceDir "preflight-$targetName-pre.json"
-    }
-    if ($Phase -eq 'post' -and -not $BaselineJson) {
-        Fail-Mp899 47 '-BaselineJson is required for post preflight'
     }
     if ($Phase -eq 'post' -and -not (Test-Path -LiteralPath $BaselineJson)) {
         Fail-Mp899 48 "baseline preflight not found: $BaselineJson"
@@ -1305,7 +1404,7 @@ function Invoke-Mp899Preflight {
         if ($BaselineJson) { $envMap['MP899_BASELINE_JSON'] = $BaselineJson }
         $result = Invoke-Mp899GoTestJson -UpgradeWorktree $UpgradeWorktree -TestName 'TestMP899Preflight' `
             -EnvMap $envMap
-        Write-Mp899Log -Name ("preflight-$Phase-test.log") -Text $result.StdOut
+        Write-Mp899Log -Name ("preflight-$targetName-$Phase-test.log") -Text $result.StdOut
         if ($result.ExitCode -ne 0 -or -not $result.Pass -or $result.Skip -ne 0) {
             Write-Host ("FAIL preflight exit={0} pass={1} skip={2}" -f $result.ExitCode, $result.Pass, $result.Skip)
             $failure = $true
@@ -1359,9 +1458,12 @@ function Invoke-Mp899Preflight {
             } else {
                 $errors += "phase=$Phase"
             }
-            if ($Phase -eq 'post') {
+            if ($BaselineJson) {
                 $baseline = [System.IO.File]::ReadAllText($BaselineJson, $script:Utf8NoBom) | ConvertFrom-Json
-                $fields = @('v1_shape', 'v2_shape', 'plan_apply', 'plan_reason', 'table_checksums')
+                $fields = @('v1_shape', 'v2_shape', 'plan_apply', 'plan_reason', 'table_counts', 'table_checksums')
+                if ($Phase -eq 'pre') {
+                    $fields += @('on_disk', 'ledger', 'common', 'pending', 'pending_groups', 'max_version')
+                }
                 foreach ($field in $fields) {
                     $a = $data.$field | ConvertTo-Json -Depth 12 -Compress
                     $b = $baseline.$field | ConvertTo-Json -Depth 12 -Compress
@@ -1385,11 +1487,18 @@ function Invoke-Mp899Snapshot {
     param(
         [Parameter(Mandatory)][string]$UpgradeWorktree,
         [Parameter(Mandatory)][string]$EvidenceDir,
-        [string]$Phase = 'pre'
+        [string]$Phase = 'pre',
+        [string]$BaselineJson
     )
     [void](Assert-Mp899Worktree -UpgradeWorktree $UpgradeWorktree)
     $targetName = Resolve-Mp899TargetName
     $target = Get-Mp899Target -Which $targetName
+    if ($Phase -eq 'post' -and [string]::IsNullOrWhiteSpace($BaselineJson)) {
+        $BaselineJson = Join-Path $EvidenceDir "snapshot-$targetName-pre.json"
+    }
+    if ($Phase -eq 'post' -and -not (Test-Path -LiteralPath $BaselineJson)) {
+        Fail-Mp899 $script:ProvisionInvalidExit "snapshot baseline missing: $BaselineJson"
+    }
     $harness = Install-Mp899TestHarness -UpgradeWorktree $UpgradeWorktree
     $jsonPath = Join-Path $EvidenceDir ("snapshot-$targetName-$Phase.json")
     $failure = $false
@@ -1424,6 +1533,17 @@ function Invoke-Mp899Snapshot {
                 Write-Host ("FAIL snapshot database={0}, want {1}" -f $data.database, $target.Database)
                 $failure = $true
             }
+            if ($BaselineJson) {
+                $baseline = [System.IO.File]::ReadAllText($BaselineJson, $script:Utf8NoBom) | ConvertFrom-Json
+                foreach ($field in @('count', 'on_disk_count', 'common', 'legacy_count', 'pending', 'pending_zero', 'has_781', 'max_version')) {
+                    $actualValue = $data.$field | ConvertTo-Json -Compress
+                    $baselineValue = $baseline.$field | ConvertTo-Json -Compress
+                    if ($actualValue -ne $baselineValue) {
+                        Write-Host ("FAIL snapshot baseline diff field={0}" -f $field)
+                        $failure = $true
+                    }
+                }
+            }
         }
     } finally {
         Remove-Mp899TestHarness -UpgradeWorktree $UpgradeWorktree
@@ -1444,6 +1564,10 @@ function Invoke-Mp899Inventory {
     $target = Get-Mp899Target -Which $targetName
     $harness = Install-Mp899TestHarness -UpgradeWorktree $UpgradeWorktree
     $jsonPath = Join-Path $EvidenceDir ("inventory-$targetName-$Phase.json")
+    $baselinePath = Join-Path $EvidenceDir ("inventory-$targetName-pre.json")
+    if ($Phase -eq 'post' -and -not (Test-Path -LiteralPath $baselinePath)) {
+        Fail-Mp899 $script:ProvisionInvalidExit "inventory baseline missing: $baselinePath"
+    }
     $failure = $false
     try {
         $envMap = @{
@@ -1461,6 +1585,7 @@ function Invoke-Mp899Inventory {
         } else {
             $envMap['MP880_DOWN_DATABASE_URL'] = $target.RawDsn
         }
+        if ($Phase -eq 'post') { $envMap['MP899_INVENTORY_BASELINE'] = $baselinePath }
         $result = Invoke-Mp899GoTestJson -UpgradeWorktree $UpgradeWorktree -TestName 'TestMP899Inventory' -EnvMap $envMap
         Write-Mp899Log -Name ("inventory-$targetName-$Phase-test.log") -Text $result.StdOut
         if ($result.ExitCode -ne 0 -or -not $result.Pass -or $result.Skip -ne 0) {
@@ -1473,6 +1598,10 @@ function Invoke-Mp899Inventory {
             $data = [System.IO.File]::ReadAllText($jsonPath, $script:Utf8NoBom) | ConvertFrom-Json
             if ($data.current_database -ne $target.Database) {
                 Write-Host ("FAIL inventory database={0}, want {1}" -f $data.current_database, $target.Database)
+                $failure = $true
+            }
+            if (-not $data.ok) {
+                Write-Host ("FAIL inventory baseline diff: {0}" -f (@($data.baseline_errors) -join '; '))
                 $failure = $true
             }
         }
@@ -1584,6 +1713,13 @@ function Invoke-Mp899Up {
         if ($Again -and [int64]$beforeData.count -ne [int64]$afterData.count) {
             Fail-Mp899 55 "up-again changed ledger count: $($beforeData.count) -> $($afterData.count)"
         }
+        if ($Again) {
+            $beforeVersions = $beforeData.ledger_versions | ConvertTo-Json -Compress
+            $afterVersions = $afterData.ledger_versions | ConvertTo-Json -Compress
+            if ($beforeVersions -ne $afterVersions) {
+                Fail-Mp899 56 'up-again changed ledger version set'
+            }
+        }
         exit 0
     } finally {
         Remove-Mp899TestHarness -UpgradeWorktree $UpgradeWorktree
@@ -1591,7 +1727,7 @@ function Invoke-Mp899Up {
 }
 
 function Invoke-Mp899Down {
-    param([Parameter(Mandatory)][string]$UpgradeWorktree, [Parameter(Mandatory)][string]$EvidenceDir, [Parameter(Mandatory)][string]$TestSource)
+    param([Parameter(Mandatory)][string]$UpgradeWorktree, [Parameter(Mandatory)][string]$EvidenceDir, [Parameter(Mandatory)][string]$TestSource, [switch]$AllowGuard)
     $upTarget = Get-Mp899Target -Which Up
     $downTarget = Get-Mp899Target -Which Down
     if ($upTarget.Database -eq $downTarget.Database) {
@@ -1641,6 +1777,9 @@ function Invoke-Mp899Down {
         Write-Host ("DOWN exit={0} down_completed={1} on_disk={2} legacy={3}" -f $down.ExitCode, $downCompleted, $finalData.on_disk_count, $finalData.legacy_count)
         if ($downCompleted) {
             Assert-Mp899LedgerState -Data $finalData -Phase 'final'
+        } else {
+            Write-Host 'DOWN_INCOMPLETE'
+            if (-not $AllowGuard) { exit 60 }
         }
         exit 0
     } finally {
@@ -1655,28 +1794,56 @@ function Get-Mp899FreeBytes {
     return [int64]$drive.AvailableFreeSpace
 }
 
-function Test-Mp899DropApproval {
-    param([Parameter(Mandatory)][string]$ApprovalPath)
-    if (-not (Test-Path -LiteralPath $ApprovalPath)) { Fail-Mp899 $script:ApprovalInvalidExit 'drop approval JSON missing' }
-    $approval = [System.IO.File]::ReadAllText($ApprovalPath, $script:Utf8NoBom) | ConvertFrom-Json
-    if ($approval.id -ne $DropApprovalCommentId) { Fail-Mp899 $script:ApprovalInvalidExit 'approval comment id mismatch' }
-    if ($approval.issue_id -ne '01a22daf-8a2f-7637-927d-69484ffd453a') { Fail-Mp899 $script:ApprovalInvalidExit 'approval issue mismatch' }
+function Get-Mp899Sha256Text {
+    param([AllowEmptyString()][string]$Text)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+        return ([System.BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '')
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Test-Mp899ApprovalDocument {
+    param($Approval, $DryRun, [string[]]$Names)
+    $errors = @()
+    if ($DropApprovalCommentId -and $Approval.id -ne $DropApprovalCommentId) { $errors += 'approval id' }
+    if ($Approval.issue_id -ne '01a22daf-8a2f-7637-927d-69484ffd453a') { $errors += 'approval issue' }
     $allowed = @('70965e4d-2761-4e77-928a-6370061cb3ee', 'd4d46044-29c8-4b39-90fd-6204bdcd4271')
-    if ($approval.author_id -notin $allowed) { Fail-Mp899 $script:ApprovalInvalidExit 'approval author mismatch' }
-    if ($approval.created_at) {
+    if ($Approval.author_id -notin $allowed) { $errors += 'approval author' }
+    if ([string]::IsNullOrWhiteSpace($Approval.created_at)) {
+        $errors += 'approval created_at missing'
+    } else {
         try {
-            $created = [datetime]::Parse($approval.created_at)
-            if ($script:DryRunStartedAt -and $created -lt $script:DryRunStartedAt) {
-                Fail-Mp899 $script:ApprovalInvalidExit 'approval predates dry-run'
-            }
+            $created = [datetime]::Parse($Approval.created_at)
+            $dry = [datetime]::Parse($DryRun.created_at)
+            if ($created -lt $dry) { $errors += 'approval predates dry-run' }
         } catch {
-            Fail-Mp899 $script:ApprovalInvalidExit 'approval created_at invalid'
+            $errors += 'approval created_at invalid'
         }
     }
+    if ([string]::IsNullOrWhiteSpace($Approval.body_sha256)) {
+        $errors += 'approval body_sha256 missing'
+    } elseif ((Get-Mp899Sha256Text $Approval.body) -ne $Approval.body_sha256) {
+        $errors += 'approval body_sha256 mismatch'
+    }
     $token = 'APPROVE DROP multica_mp880 multica_mp880_replay'
-    $lines = @($approval.body -split "`n" | ForEach-Object { $_.Trim() })
-    if (@($lines | Where-Object { $_ -eq $token }).Count -ne 1) {
-        Fail-Mp899 $script:ApprovalInvalidExit 'approval action token missing'
+    $lines = @($Approval.body -split "`n" | ForEach-Object { $_.Trim() })
+    if (@($lines | Where-Object { $_ -eq $token }).Count -ne 1) { $errors += 'approval token' }
+    $dryNames = @($DryRun.databases | Sort-Object)
+    $wantNames = @($Names | Sort-Object)
+    if (($dryNames -join ',') -ne ($wantNames -join ',')) { $errors += 'approval database set' }
+    return $errors
+}
+
+function Test-Mp899DropApproval {
+    param([Parameter(Mandatory)][string]$ApprovalPath, $DryRun, [string[]]$Names)
+    if (-not (Test-Path -LiteralPath $ApprovalPath)) { Fail-Mp899 $script:ApprovalInvalidExit 'drop approval JSON missing' }
+    $approval = [System.IO.File]::ReadAllText($ApprovalPath, $script:Utf8NoBom) | ConvertFrom-Json
+    $errors = Test-Mp899ApprovalDocument -Approval $approval -DryRun $DryRun -Names $Names
+    if ($errors.Count -ne 0) {
+        Fail-Mp899 $script:ApprovalInvalidExit ("approval rejected: " + ($errors -join '; '))
     }
     return $approval
 }
@@ -1713,7 +1880,7 @@ function Invoke-Mp899CleanupClones {
     if (-not $DropApprovalCommentId) { Fail-Mp899 $script:ApprovalInvalidExit '-DropApprovalCommentId is required' }
     $approvalPath = [Environment]::GetEnvironmentVariable('MP899_DROP_APPROVAL_JSON')
     if ([string]::IsNullOrWhiteSpace($approvalPath)) { Fail-Mp899 $script:ApprovalInvalidExit 'MP899_DROP_APPROVAL_JSON is required' }
-    [void](Test-Mp899DropApproval -ApprovalPath $approvalPath)
+    [void](Test-Mp899DropApproval -ApprovalPath $approvalPath -DryRun $dryRun -Names $names)
     foreach ($name in $names) {
         $r = Invoke-Mp899PgTool -Tool 'dropdb.exe' -Dsn $admin.RawDsn -Purpose 'pg_admin' -Database '' -NoDatabase -ExtraArgs @('--if-exists', $name)
         if ($r.ExitCode -ne 0) { Fail-Mp899 $script:ProvisionInvalidExit "dropdb failed for $name" }
@@ -1724,7 +1891,7 @@ function Invoke-Mp899CleanupClones {
 }
 
 function Invoke-Mp899Provision {
-    param([Parameter(Mandatory)][string]$UpgradeWorktree, [Parameter(Mandatory)][string]$EvidenceDir)
+    param([Parameter(Mandatory)][string]$UpgradeWorktree, [Parameter(Mandatory)][string]$EvidenceDir, [switch]$NoExit)
     [void](Assert-Mp899Worktree -UpgradeWorktree $UpgradeWorktree)
     $prod = Get-Mp899ProdTarget
     $admin = Get-Mp899AdminTarget
@@ -1744,6 +1911,9 @@ function Invoke-Mp899Provision {
         if ($r.ExitCode -ne 0) { Fail-Mp899 $script:ProvisionInvalidExit 'pg_dump failed' }
         $tocResult = Invoke-Mp899Child -Exe (Join-Path $bin 'pg_restore.exe') -ArgList @('--list', $dump) -TimeoutMs 600000
         if ($tocResult.ExitCode -ne 0) { Fail-Mp899 $script:ProvisionInvalidExit 'pg_restore --list failed' }
+        if ((Get-Item -LiteralPath $dump).Length -le 0 -or $tocResult.StdOut -notmatch 'schema_migrations') {
+            Fail-Mp899 $script:ProvisionInvalidExit 'dump empty or TOC missing schema_migrations'
+        }
         Write-Mp899Utf8File -Path $toc -Text $tocResult.StdOut
         $schemaResult = Invoke-Mp899PgTool -Tool 'pg_dump.exe' -Dsn $prod.RawDsn -Purpose 'pg_dump' -Database $prod.Database `
             -ExtraArgs @('--create', '--schema-only', '--format=plain', '--file', $schema)
@@ -1760,6 +1930,9 @@ function Invoke-Mp899Provision {
     $dumpItem = Get-Item -LiteralPath $dump
     $dumpHash = (Get-FileHash -LiteralPath $dump -Algorithm SHA256).Hash
     $size = $dumpItem.Length
+    if ($recover -and $p.dump_sha256 -ne $dumpHash) {
+        Fail-Mp899 $script:ProvisionInvalidExit 'recover dump SHA256 mismatch'
+    }
     if ((Get-Mp899FreeBytes $EvidenceDir) -lt (4 * $size + 2GB)) {
         Fail-Mp899 $script:ProvisionInvalidExit 'free space below 4*dump+2GB'
     }
@@ -1782,35 +1955,48 @@ function Invoke-Mp899Provision {
             -ExtraArgs @('--no-owner', '--no-privileges', '--single-transaction', '--exit-on-error', $dump)
         if ($restore.ExitCode -ne 0) { Fail-Mp899 $script:ProvisionInvalidExit "pg_restore failed for $($target.Database)" }
     }
+    $versionResult = Invoke-Mp899Child -Exe (Join-Path $bin 'pg_dump.exe') -ArgList @('--version') -TimeoutMs 30000
+    $pgVersion = if ($versionResult.ExitCode -eq 0) { $versionResult.StdOut.Trim() } else { 'unknown' }
     Write-Mp899Log -Name 'toolchain.json' -Text (@{
         pg_bin = $bin
-        pg_dump_version = '17.6'
+        pg_dump_version = $pgVersion
         pgsslmode = $prod.SslMode
         root_cert = if ($ProdSslRootCert) { 'provided' } else { 'none' }
     } | ConvertTo-Json)
-    Write-Mp899Log -Name 'pg-dump.json' -Text (@{
-        dump = $dump
-        bytes = $size
-        sha256 = $dumpHash
-        toc = $toc
-        sslmode = $prod.SslMode
-    } | ConvertTo-Json)
-    Write-Mp899Log -Name 'clone-provenance.json' -Text (@{
-        dump = $dump
-        dump_sha256 = $dumpHash
-        up = $up.Database
-        down = $down.Database
-        endpoint = $up.Endpoint
-        encoding = $encoding
-        lc_collate = $collate
-        lc_ctype = $ctype
-    } | ConvertTo-Json)
+    if (-not $recover) {
+        Write-Mp899Log -Name 'pg-dump.json' -Text (@{
+            dump = $dump
+            bytes = $size
+            sha256 = $dumpHash
+            toc = $toc
+            sslmode = $prod.SslMode
+        } | ConvertTo-Json)
+        Write-Mp899Log -Name 'clone-provenance.json' -Text (@{
+            dump = $dump
+            dump_sha256 = $dumpHash
+            up = $up.Database
+            down = $down.Database
+            endpoint = $up.Endpoint
+            encoding = $encoding
+            lc_collate = $collate
+            lc_ctype = $ctype
+        } | ConvertTo-Json)
+    } else {
+        Write-Mp899Log -Name 'recover-provenance.json' -Text (@{
+            dump = $dump
+            dump_sha256 = $dumpHash
+            source_provenance = $provenance
+            target = $down.Database
+            endpoint = $down.Endpoint
+        } | ConvertTo-Json)
+    }
     Write-Mp899Log -Name 'clone-retained.json' -Text (@{
         clone_retained = $true
         up = $up.Database
         down = $down.Database
     } | ConvertTo-Json)
     Write-Host 'PROVISION_OK'
+    if ($NoExit) { return }
     exit 0
 }
 
@@ -1884,7 +2070,7 @@ switch ($Mode) {
         Invoke-Mp899NegativeGate -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -TestSource $TestSource -MonitorSource $MonitorSource
     }
     'Preflight' { Invoke-Mp899Preflight -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Phase $Phase }
-    'Snapshot' { Invoke-Mp899Snapshot -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Phase $Phase }
+    'Snapshot' { Invoke-Mp899Snapshot -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Phase $Phase -BaselineJson $BaselineJson }
     'Inventory' { Invoke-Mp899Inventory -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Phase $Phase }
     'Verify' {
         $verifyTarget = Resolve-Mp899TargetName
@@ -1894,11 +2080,16 @@ switch ($Mode) {
     'Provision' { Invoke-Mp899Provision -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir }
     'Recover' {
         if ([string]::IsNullOrWhiteSpace($RestoreFromDump)) { Fail-Mp899 $script:ProvisionInvalidExit 'Recover requires -RestoreFromDump' }
-        Invoke-Mp899Provision -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir
+        $recoverTarget = Resolve-Mp899TargetName
+        if ($recoverTarget -ne 'Down') { Fail-Mp899 2 'Recover requires -Target Down' }
+        $baseline = Join-Path $EvidenceDir 'preflight-down-pre.json'
+        if (-not (Test-Path -LiteralPath $baseline)) { Fail-Mp899 $script:ProvisionInvalidExit 'Recover requires preflight-down-pre.json' }
+        Invoke-Mp899Provision -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -NoExit
+        Invoke-Mp899Preflight -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Phase 'pre' -BaselineJson $baseline
     }
     'CleanupClones' { Invoke-Mp899CleanupClones }
     'Test' { Invoke-Mp899TestList -UpgradeWorktree $UpgradeWorktree -TestSource $TestSource -EvidenceDir $EvidenceDir }
     'Up' { Invoke-Mp899Up -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Stage 'up-primary' }
     'UpAgain' { Invoke-Mp899Up -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Stage 'up-again-primary' -Again }
-    'Down' { Invoke-Mp899Down -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -TestSource $TestSource }
+    'Down' { Invoke-Mp899Down -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -TestSource $TestSource -AllowGuard:$AllowGuard }
 }
