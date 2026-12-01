@@ -2262,9 +2262,9 @@ switch ($Mode) {
         Invoke-Mp899Preflight -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Phase 'pre' -BaselineJson $baseline -ResultName 'preflight-down-recover.json'
     }
     'Restore' {
+        if ((Resolve-Mp899TargetName) -ne 'Up') { Fail-Mp899 2 'Restore requires -Target Up' }
         if ([string]::IsNullOrWhiteSpace($RestoreFromDump)) { Fail-Mp899 $script:ProvisionInvalidExit 'Restore requires -RestoreFromDump' }
         if (-not (Test-Path -LiteralPath $RestoreFromDump)) { Fail-Mp899 $script:ProvisionInvalidExit 'restore dump not found' }
-        if ((Resolve-Mp899TargetName) -ne 'Up') { Fail-Mp899 2 'Restore requires -Target Up' }
         Invoke-Mp899Provision -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -RestoreOnlyUp
     }
     'CleanupClones' { Invoke-Mp899CleanupClones -Execute:$ExecuteCleanup -DatabaseNames $CleanupDatabaseNames }
