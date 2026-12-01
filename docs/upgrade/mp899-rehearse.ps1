@@ -1514,6 +1514,9 @@ function Assert-Mp899LedgerState {
         if ([int64]$Data.common -ne 0) { $errors += "common=$($Data.common)" }
         if ([int64]$Data.on_disk_count -ne 0) { $errors += "on_disk_count=$($Data.on_disk_count)" }
         if ([int64]$Data.legacy_count -ne 24) { $errors += "legacy_count=$($Data.legacy_count)" }
+        if ([int64]$Data.pending -ne 803) { $errors += "pending=$($Data.pending)" }
+        if ($Data.max_version -ne '606_chat_message_context_task_index') { $errors += "max=$($Data.max_version)" }
+        if ($Data.has_781) { $errors += 'has_781=true' }
     }
     if ($errors.Count -ne 0) {
         Write-Host ("FAIL ledger state phase={0}: {1}" -f $Phase, ($errors -join '; '))
