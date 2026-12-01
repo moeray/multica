@@ -2,5 +2,10 @@
 *.sh text eol=lf
 docker/entrypoint.sh text eol=lf
 
+# Built-in skill frontmatter is parsed by Go tests; Windows autocrlf must not
+# turn the leading `---` line into CRLF.
+server/internal/service/builtin_skills/**/*.md text eol=lf
+server/internal/service/builtin_skills_legacy/**/*.md text eol=lf
+
 # Default behavior
 * text=auto

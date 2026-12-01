@@ -85,6 +85,9 @@ const (
 )
 
 func testDatabaseURL() string {
+	if dbURL := os.Getenv("MP880_TEST_DATABASE_URL"); dbURL != "" {
+		return dbURL
+	}
 	if dbURL := os.Getenv("DATABASE_URL"); dbURL != "" {
 		return dbURL
 	}
@@ -98,11 +101,11 @@ func openTestPool(t *testing.T) *pgxpool.Pool {
 	defer cancel()
 	pool, err := pgxpool.New(ctx, dbURL)
 	if err != nil {
-		t.Skipf("could not connect to %s: %v", dbURL, err)
+		t.Skipf("could not connect to %s: %v", redactMP880DSN(dbURL), err)
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		t.Skipf("database not reachable at %s: %v", dbURL, err)
+		t.Skipf("database not reachable at %s: %v", redactMP880DSN(dbURL), err)
 	}
 	t.Cleanup(pool.Close)
 	return pool

@@ -249,7 +249,11 @@ func TestGuardLocalPathLinksOnlyFiresInAgentContext(t *testing.T) {
 		if err == nil {
 			t.Fatal("expected a hard failure inside agent context")
 		}
-		if !strings.Contains(err.Error(), shot) {
+		resolved, resolveErr := filepath.EvalSymlinks(shot)
+		if resolveErr != nil {
+			t.Fatalf("resolve fixture path: %v", resolveErr)
+		}
+		if !strings.Contains(normalizeWindowsPath(err.Error()), normalizeWindowsPath(resolved)) {
 			t.Errorf("error should name the offending target, got: %v", err)
 		}
 	})
@@ -260,6 +264,12 @@ func TestGuardLocalPathLinksOnlyFiresInAgentContext(t *testing.T) {
 			t.Errorf("expected no error for a clean body, got: %v", err)
 		}
 	})
+}
+
+func normalizeWindowsPath(value string) string {
+	value = strings.TrimPrefix(value, `\\?\`)
+	value = strings.ReplaceAll(value, `\\`, `\`)
+	return strings.ToLower(filepath.ToSlash(value))
 }
 
 // The per-command fix hint should now use `issue update --attachment`.

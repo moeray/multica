@@ -353,7 +353,7 @@ func TestRerunReviewFailsClosedWhenSupersedeFails(t *testing.T) {
 		Queries:   fx.f.q,
 		TxStarter: failingTxStarter{err: errors.New("injected supersede failure")},
 	}
-	_, err = broken.RerunIssue(ctx, fx.issue.ID, first.Task.ID, pgtype.UUID{}, parseTestUUID(t, fx.f.UserID), nil)
+	_, err = broken.RerunIssue(ctx, fx.issue.ID, first.Task.ID, pgtype.UUID{}, parseTestUUID(t, fx.f.UserID), false, nil)
 	if err == nil {
 		t.Fatal("RerunIssue succeeded despite a failed supersede")
 	}

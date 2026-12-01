@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Loader2, RefreshCw } from "lucide-react";
+import { Loader2, RefreshCw } from "@multica/ui/icons";
 import { useAttachChatSessionChannelBinding } from "@multica/core/chat/mutations";
 import type { ChatSession } from "@multica/core/types";
 import { Button } from "@multica/ui/components/ui/button";

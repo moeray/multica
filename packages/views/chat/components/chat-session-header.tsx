@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Archive, ArchiveRestore, MoreHorizontal, Pencil, Trash2, UserRound } from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Archive, ArchiveRestore, MoreHorizontal, Pencil, Trash2, UserRound } from "@multica/ui/icons";
 import { Button } from "@multica/ui/components/ui/button";
 import {
   DropdownMenu,
@@ -35,6 +35,7 @@ import { useT } from "../../i18n";
 import { ChatChannelBadge, isFeishuChatSession } from "./chat-channel-badge";
 import { ChatChannelBindingDialog } from "./chat-channel-binding-dialog";
 import { ChatChannelRebindDialog } from "./chat-channel-rebind-dialog";
+import { ChatWakeupHeaderButton, useChatWakeups } from "./chat-wakeups";
 
 /**
  * Per-session header for the conversation pane: agent avatar + editable chat
@@ -46,6 +47,7 @@ export function ChatSessionHeader({
   session,
   agent,
   onArchive,
+  leading,
   sessions = [],
   canChangeBinding = false,
 }: {
@@ -55,6 +57,7 @@ export function ChatSessionHeader({
   // next chat on desktop, back to the list on mobile), so the parent owns it —
   // see ChatPage.handleArchive. Falls back to a plain status flip if unwired.
   onArchive?: (session: ChatSession) => void;
+  leading?: ReactNode;
   sessions?: ChatSession[];
   canChangeBinding?: boolean;
 }) {
@@ -64,6 +67,7 @@ export function ChatSessionHeader({
   const deleteSession = useDeleteChatSession();
   const setArchived = useSetChatSessionArchived();
   const setActiveSession = useChatStore((s) => s.setActiveSession);
+  const wakeups = useChatWakeups(session.id);
 
   const isArchived = session.status === "archived";
   const isFeishu = isFeishuChatSession(session);
@@ -116,6 +120,17 @@ export function ChatSessionHeader({
     blurCommitTimeoutRef.current = null;
   };
 
+  // Switching conversations must not carry an open editor or a draft from the
+  // previous chat into the next one.
+  useEffect(() => {
+    setEditing(false);
+    setDraft(session.title ?? "");
+    if (blurCommitTimeoutRef.current !== null) {
+      clearTimeout(blurCommitTimeoutRef.current);
+      blurCommitTimeoutRef.current = null;
+    }
+  }, [session.id, session.title]);
+
   const startRename = () => {
     clearPendingBlurCommit();
     isComposingRef.current = false;
@@ -160,6 +175,7 @@ export function ChatSessionHeader({
 
   return (
     <div className="flex h-12 shrink-0 items-center gap-3 border-b px-4">
+      {leading}
       {agent ? (
         <ActorAvatar actorType="agent" actorId={agent.id} size="lg" enableHoverCard showStatusDot />
       ) : (
@@ -262,6 +278,7 @@ export function ChatSessionHeader({
         )}
       </div>
 
+      <ChatWakeupHeaderButton sessionId={session.id} wakeups={wakeups} />
       <DropdownMenu>
         <DropdownMenuTrigger
           render={
@@ -285,7 +302,7 @@ export function ChatSessionHeader({
               render={<AppLink href={wsPaths.agentDetail(agent.id)} />}
             >
               <UserRound className="h-4 w-4" />
-              {t(($) => $.header.view_profile)}
+              {t(($) => $.header.agent_settings)}
             </DropdownMenuItem>
           )}
           <DropdownMenuSeparator />

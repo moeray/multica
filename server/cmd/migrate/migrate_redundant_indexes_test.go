@@ -147,16 +147,16 @@ func openTestPoolWithSearchPath(t *testing.T, schema string) *pgxpool.Pool {
 	if err != nil {
 		t.Fatalf("parse test database URL: %v", err)
 	}
-	config.ConnConfig.RuntimeParams["search_path"] = schema
+	config.ConnConfig.RuntimeParams["search_path"] = schema + ", public"
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	pool, err := pgxpool.NewWithConfig(ctx, config)
 	if err != nil {
-		t.Fatalf("open schema-scoped test pool: %v", err)
+		t.Skipf("open schema-scoped test pool at %s: %v", redactMP880DSN(testDatabaseURL()), err)
 	}
 	if err := pool.Ping(ctx); err != nil {
 		pool.Close()
-		t.Fatalf("ping schema-scoped test pool: %v", err)
+		t.Skipf("ping schema-scoped test pool at %s: %v", redactMP880DSN(testDatabaseURL()), err)
 	}
 	t.Cleanup(pool.Close)
 	return pool
