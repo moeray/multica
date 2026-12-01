@@ -911,7 +911,7 @@ function Get-Mp899RepoRoot {
 function Assert-Mp899Artifact {
     param([Parameter(Mandatory)][string]$Sha, [Parameter(Mandatory)][string]$Path)
     $repo = Get-Mp899RepoRoot
-    $expected = (& git -C $repo rev-parse "$Sha:docs/upgrade/mp899-rehearse.ps1" 2>$null)
+    $expected = (& git -C $repo rev-parse "${Sha}:docs/upgrade/mp899-rehearse.ps1" 2>$null)
     if ($null -eq $expected) { Fail-Mp899 2 "cannot resolve artifact blob for $Sha" }
     $expected = ($expected -join '').Trim()
     $actual = (& git hash-object $Path 2>$null)
