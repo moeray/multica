@@ -31,6 +31,7 @@ $script:DsnEmptyExit = 11
 $script:PgEnvExit = 12
 $script:DsnInvalidExit = 13
 $script:GoGateExit = 14
+$script:TargetSuffixExit = 15
 
 function Write-Mp899Utf8File {
     param([Parameter(Mandatory)][string]$Path, [AllowEmptyString()][string]$Text)
@@ -198,7 +199,7 @@ function Test-Mp899ScratchDsn {
         return $result
     }
     $sslmode = $sslValues[0]
-    if ($sslmode -notin @('disable', 'require', 'verify-ca', 'verify-full')) {
+    if ($sslmode -notin @('disable', 'require')) {
         $result.Reason = "sslmode:$sslmode"
         return $result
     }
@@ -229,6 +230,17 @@ function Test-Mp899ScratchDsn {
     return $result
 }
 
+function Test-Mp899TargetSuffix {
+    param(
+        [ValidateSet('Up', 'Down')][string]$Which,
+        [Parameter(Mandatory)][string]$Database
+    )
+    if ($Which -eq 'Up') {
+        return ($Database -match '_mp880$')
+    }
+    return ($Database -match '_mp880_replay$')
+}
+
 function Get-Mp899Target {
     param([ValidateSet('Up', 'Down')][string]$Which)
 
@@ -249,6 +261,10 @@ function Get-Mp899Target {
     $target = Test-Mp899ScratchDsn $raw
     if (-not $target.Ok) {
         Fail-Mp899 $script:DsnInvalidExit "$envName is invalid: $($target.Reason)"
+    }
+    if (-not (Test-Mp899TargetSuffix -Which $Which -Database $target.Database)) {
+        $expected = if ($Which -eq 'Up') { '_mp880' } else { '_mp880_replay' }
+        Fail-Mp899 $script:TargetSuffixExit "$envName database must end with $expected, got $($target.Database)"
     }
     return [pscustomobject]@{
         Which       = $Which
@@ -492,6 +508,7 @@ function Compare-Mp899DbStats {
     $names = @($beforeMap.Keys + $afterMap.Keys | Sort-Object -Unique)
     $deltas = @()
     $allZero = $true
+    $anyResetChanged = $false
     foreach ($name in $names) {
         $b = $beforeMap[$name]
         $a = $afterMap[$name]
@@ -499,15 +516,31 @@ function Compare-Mp899DbStats {
         $as = if ($null -eq $a) { 0 } else { [int64]$a.sessions }
         $bn = if ($null -eq $b) { 0 } else { [int64]$b.numbackends }
         $an = if ($null -eq $a) { 0 } else { [int64]$a.numbackends }
+        $bReset = if ($null -eq $b) { '' } else { [string]$b.stats_reset }
+        $aReset = if ($null -eq $a) { '' } else { [string]$a.stats_reset }
+        $resetChanged = ($bReset -ne $aReset)
         $delta = [pscustomobject]@{
-            datname       = $name
+            datname        = $name
             sessions_delta = ($as - $bs)
             backends_delta = ($an - $bn)
+            stats_reset_changed = $resetChanged
+            before_stats_reset  = $bReset
+            after_stats_reset   = $aReset
         }
         $deltas += $delta
         if ($delta.sessions_delta -ne 0) { $allZero = $false }
+        if ($resetChanged) {
+            $allZero = $false
+            $anyResetChanged = $true
+        }
     }
-    return [pscustomobject]@{ AllZero = $allZero; Deltas = $deltas; Before = $before; After = $after }
+    return [pscustomobject]@{
+        AllZero           = $allZero
+        StatsResetChanged = $anyResetChanged
+        Deltas            = $deltas
+        Before            = $before
+        After             = $after
+    }
 }
 
 function Invoke-Mp899GoTestJson {
@@ -548,11 +581,20 @@ function Assert-Mp899Worktree {
     return $head
 }
 
+function Get-Mp899MigrateLogName {
+    param(
+        [Parameter(Mandatory)][string]$Stage,
+        [ValidateSet('stdout', 'stderr')][string]$Stream
+    )
+    return "migrate-$Stage-$Stream.log"
+}
+
 function Invoke-Mp899Migrate {
     param(
         [Parameter(Mandatory)][string]$UpgradeWorktree,
         [Parameter(Mandatory)][string]$Direction,
         [Parameter(Mandatory)][string]$Dsn,
+        [Parameter(Mandatory)][string]$Stage,
         [int]$TimeoutMs = 3600000
     )
     $result = Invoke-Mp899Child -Exe 'go.exe' `
@@ -562,8 +604,8 @@ function Invoke-Mp899Migrate {
             'DATABASE_URL' = $Dsn
             'MP880_CLONE_OK' = '1'
         } -TimeoutMs $TimeoutMs -RecordSpawn
-    Write-Mp899Log -Name ("migrate-$Direction-stdout.log") -Text $result.StdOut
-    Write-Mp899Log -Name ("migrate-$Direction-stderr.log") -Text $result.StdErr
+    Write-Mp899Log -Name (Get-Mp899MigrateLogName -Stage $Stage -Stream 'stdout') -Text $result.StdOut
+    Write-Mp899Log -Name (Get-Mp899MigrateLogName -Stage $Stage -Stream 'stderr') -Text $result.StdErr
     return $result
 }
 
@@ -610,7 +652,7 @@ function Invoke-Mp899StaticSelfTest {
     $accept = @(
         'postgres://user:pass@127.0.0.1:5432/foo_mp880?sslmode=disable',
         'postgresql://user:pass@localhost:5432/foo_mp880_replay?sslmode=require',
-        'postgres://user:pass@[::1]:5432/foo_mp880?sslmode=verify-full',
+        'postgres://user:pass@[::1]:5432/foo_mp880?sslmode=disable',
         'postgres://user:pass@localhost:5433/foo_mp880?sslmode=disable&connect_timeout=5'
     )
     $reject = @(
@@ -623,6 +665,8 @@ function Invoke-Mp899StaticSelfTest {
         'postgres://user:pass@10.0.0.1:5432/foo_mp880?sslmode=disable',
         'postgres://user:pass@127.0.0.1:5432/foo?sslmode=disable',
         'postgres://user:pass@127.0.0.1:5432/foo_mp880?sslmode=prefer',
+        'postgres://user:pass@127.0.0.1:5432/foo_mp880?sslmode=verify-ca',
+        'postgres://user:pass@127.0.0.1:5432/foo_mp880?sslmode=verify-full',
         'postgres://user:pass@127.0.0.1:5432/foo_mp880?sslmode=disable&host=prod',
         'postgres://user:pass@127.0.0.1:5432/foo_mp880?sslmode=disable#frag',
         'postgres://user:pass@127.0.0.1:0/foo_mp880?sslmode=disable'
@@ -658,7 +702,42 @@ function Invoke-Mp899StaticSelfTest {
             Write-Host ("FAIL clone_ok value={0} got={1}" -f $case.Value, $got)
         }
     }
-    Write-Host ("SUMMARY accept={0} reject={1} clone_ok={2} failures={3}" -f $accept.Count, $reject.Count, $cloneOkCases.Count, $failures)
+    $suffixCases = @(
+        @{ Which = 'Up'; Database = 'foo_mp880'; Want = $true },
+        @{ Which = 'Up'; Database = 'foo_mp880_replay'; Want = $false },
+        @{ Which = 'Down'; Database = 'foo_mp880_replay'; Want = $true },
+        @{ Which = 'Down'; Database = 'foo_mp880'; Want = $false }
+    )
+    foreach ($case in $suffixCases) {
+        $got = Test-Mp899TargetSuffix -Which $case.Which -Database $case.Database
+        if ($got -ne $case.Want) {
+            $failures++
+            Write-Host ("FAIL suffix which={0} db={1} got={2}" -f $case.Which, $case.Database, $got)
+        }
+    }
+    $syntheticBefore = @(
+        [pscustomobject]@{ datname = 'clone'; sessions = 10; numbackends = 2; stats_reset = '2026-01-01T00:00:00Z' },
+        [pscustomobject]@{ datname = 'multica'; sessions = 5; numbackends = 1; stats_reset = '2026-01-01T00:00:00Z' }
+    )
+    $syntheticAfter = @(
+        [pscustomobject]@{ datname = 'clone'; sessions = 10; numbackends = 2; stats_reset = '2026-01-01T00:00:00Z' },
+        [pscustomobject]@{ datname = 'multica'; sessions = 5; numbackends = 1; stats_reset = '2026-01-01T00:01:00Z' }
+    )
+    $beforePath = Join-Path ([System.IO.Path]::GetTempPath()) ('mp899-selftest-stats-before-' + [guid]::NewGuid().ToString('N') + '.json')
+    $afterPath = Join-Path ([System.IO.Path]::GetTempPath()) ('mp899-selftest-stats-after-' + [guid]::NewGuid().ToString('N') + '.json')
+    try {
+        Write-Mp899Utf8File -Path $beforePath -Text ($syntheticBefore | ConvertTo-Json -Depth 4)
+        Write-Mp899Utf8File -Path $afterPath -Text ($syntheticAfter | ConvertTo-Json -Depth 4)
+        $stats = Compare-Mp899DbStats -BeforePath $beforePath -AfterPath $afterPath
+        if ($stats.AllZero -or -not $stats.StatsResetChanged) {
+            $failures++
+            Write-Host 'FAIL stats_reset synthetic case did not fail'
+        }
+    } finally {
+        if (Test-Path -LiteralPath $beforePath) { Remove-Item -LiteralPath $beforePath -Force }
+        if (Test-Path -LiteralPath $afterPath) { Remove-Item -LiteralPath $afterPath -Force }
+    }
+    Write-Host ("SUMMARY accept={0} reject={1} clone_ok={2} suffix={3} stats_reset={4} failures={5}" -f $accept.Count, $reject.Count, $cloneOkCases.Count, $suffixCases.Count, 1, $failures)
     if ($failures -ne 0) { exit 1 }
     exit 0
 }
@@ -671,6 +750,7 @@ function Invoke-Mp899NegativeGate {
         [Parameter(Mandatory)][string]$MonitorSource
     )
 
+    [void](Assert-Mp899Worktree -UpgradeWorktree $UpgradeWorktree)
     $target = Get-Mp899Target -Which Up
     $monitor = Install-Mp899Monitor -UpgradeWorktree $UpgradeWorktree -MonitorSource $MonitorSource -EvidenceDir $EvidenceDir
     $beforePath = Join-Path $EvidenceDir 'pg-stat-before.json'
@@ -723,6 +803,13 @@ function Invoke-Mp899NegativeGate {
         $result = Invoke-Mp899Child -Exe 'powershell.exe' `
             -ArgList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, '-Mode', 'GateOnly', '-NoGoGate', '-UpgradeWorktree', $UpgradeWorktree) `
             -WorkingDirectory $UpgradeWorktree -EnvMap $envMap -TimeoutMs 60000
+        $caseJson = [ordered]@{
+            name = $case.Name
+            exit_code = $result.ExitCode
+            stderr_summary = ($result.StdErr -split "`n" | Select-Object -First 3) -join ' | '
+            stdout_summary = ($result.StdOut -split "`n" | Select-Object -First 3) -join ' | '
+        }
+        Write-Mp899Log -Name ("negative-case-$($case.Name).json") -Text ($caseJson | ConvertTo-Json -Depth 4)
         if ($result.ExitCode -eq 0) {
             $failures++
             Write-Host ("FAIL negative case unexpectedly succeeded: {0}" -f $case.Name)
@@ -763,6 +850,7 @@ function Invoke-Mp899TestList {
         [Parameter(Mandatory)][string]$TestSource,
         [Parameter(Mandatory)][string]$EvidenceDir
     )
+    [void](Assert-Mp899Worktree -UpgradeWorktree $UpgradeWorktree)
     $target = Get-Mp899Target -Which Up
     $harness = Install-Mp899TestHarness -UpgradeWorktree $UpgradeWorktree
     $tests = @(
@@ -803,51 +891,182 @@ function Invoke-Mp899Preflight {
     param(
         [Parameter(Mandatory)][string]$UpgradeWorktree,
         [Parameter(Mandatory)][string]$EvidenceDir,
-        [string]$Phase = 'pre'
+        [string]$Phase = 'pre',
+        [string]$BaselineJson
     )
+    [void](Assert-Mp899Worktree -UpgradeWorktree $UpgradeWorktree)
+    if ($Phase -eq 'post' -and -not $BaselineJson) {
+        Fail-Mp899 47 '-BaselineJson is required for post preflight'
+    }
+    if ($Phase -eq 'post' -and -not (Test-Path -LiteralPath $BaselineJson)) {
+        Fail-Mp899 48 "baseline preflight not found: $BaselineJson"
+    }
     $target = Get-Mp899Target -Which Up
     $harness = Install-Mp899TestHarness -UpgradeWorktree $UpgradeWorktree
     $jsonPath = Join-Path $EvidenceDir ("preflight-$Phase.json")
+    $failure = $false
     try {
+        $envMap = @{
+            'MP880_CLONE_OK' = '1'
+            'MP880_TEST_DATABASE_URL' = $target.RawDsn
+            'MP899_PREFLIGHT_JSON' = $jsonPath
+            'MP899_PREFLIGHT_PHASE' = $Phase
+            'PGOPTIONS' = $null
+            'PGSERVICE' = $null
+            'PGSERVICEFILE' = $null
+        }
+        if ($BaselineJson) { $envMap['MP899_BASELINE_JSON'] = $BaselineJson }
         $result = Invoke-Mp899GoTestJson -UpgradeWorktree $UpgradeWorktree -TestName 'TestMP899Preflight' `
-            -EnvMap @{
-                'MP880_CLONE_OK' = '1'
-                'MP880_TEST_DATABASE_URL' = $target.RawDsn
-                'MP899_PREFLIGHT_JSON' = $jsonPath
-                'MP899_PREFLIGHT_PHASE' = $Phase
-                'PGOPTIONS' = $null
-                'PGSERVICE' = $null
-                'PGSERVICEFILE' = $null
-            }
+            -EnvMap $envMap
         Write-Mp899Log -Name ("preflight-$Phase-test.log") -Text $result.StdOut
         if ($result.ExitCode -ne 0 -or -not $result.Pass -or $result.Skip -ne 0) {
             Write-Host ("FAIL preflight exit={0} pass={1} skip={2}" -f $result.ExitCode, $result.Pass, $result.Skip)
-            exit 1
-        }
-        if (-not (Test-Path -LiteralPath $jsonPath)) {
+            $failure = $true
+        } elseif (-not (Test-Path -LiteralPath $jsonPath)) {
             Write-Host ("FAIL preflight JSON missing: {0}" -f $jsonPath)
-            exit 1
+            $failure = $true
+        } else {
+            $data = [System.IO.File]::ReadAllText($jsonPath, $script:Utf8NoBom) | ConvertFrom-Json
+            $errors = @()
+            if (-not $data.ok) { $errors += 'json_ok=false' }
+            if ($null -eq $data.pending_groups) { $errors += 'pending_groups_missing' }
+            if ([int]$data.on_disk -ne 803) { $errors += "on_disk=$($data.on_disk)" }
+            if ($null -ne $data.pending_groups) {
+                if ([int]$data.pending_groups.upstream_583_606 -ne 24) { $errors += "g583=$($data.pending_groups.upstream_583_606)" }
+                if ([int]$data.pending_groups.upstream_607_755 -ne 148) { $errors += "g607=$($data.pending_groups.upstream_607_755)" }
+                if ([int]$data.pending_groups.local_762_785 -ne 24) { $errors += "g762=$($data.pending_groups.local_762_785)" }
+                if ([int]$data.pending_groups.unexpected -ne 0) { $errors += "gunexpected=$($data.pending_groups.unexpected)" }
+            }
+            if (@($data.unexpected).Count -ne 0) { $errors += "unexpected=$(@($data.unexpected) -join ',')" }
+            if ($data.current_schema -ne 'public') { $errors += "schema=$($data.current_schema)" }
+            if ($Phase -in @('pre', 'inventory')) {
+                if ([int]$data.common -ne 607) { $errors += "common=$($data.common)" }
+                if ([int]$data.pending -ne 196) { $errors += "pending=$($data.pending)" }
+                if ([int]$data.ledger -ne 631) { $errors += "ledger=$($data.ledger)" }
+                if ($data.max_version -ne '606_chat_message_context_task_index') { $errors += "max=$($data.max_version)" }
+            } elseif ($Phase -eq 'post') {
+                if ([int]$data.common -ne 803) { $errors += "common=$($data.common)" }
+                if ([int]$data.pending -ne 0) { $errors += "pending=$($data.pending)" }
+                if ([int]$data.expected_ledger -ne 827) { $errors += "expected_ledger=$($data.expected_ledger)" }
+                if ([int]$data.ledger -ne [int]$data.expected_ledger) { $errors += "ledger=$($data.ledger)" }
+                if ($data.max_version -ne '785_chat_message_context_task_index') { $errors += "max=$($data.max_version)" }
+            } else {
+                $errors += "phase=$Phase"
+            }
+            if ($errors.Count -ne 0) {
+                Write-Host ("FAIL preflight assertions: {0}" -f ($errors -join '; '))
+                $failure = $true
+            }
         }
-        $data = [System.IO.File]::ReadAllText($jsonPath, $script:Utf8NoBom) | ConvertFrom-Json
-        if (-not $data.ok) {
-            Write-Host ("FAIL preflight JSON ok=false: {0}" -f $jsonPath)
-            exit 1
-        }
-        Write-Host ("PASS preflight phase={0} json={1}" -f $Phase, $jsonPath)
-        exit 0
     } finally {
         Remove-Mp899TestHarness -UpgradeWorktree $UpgradeWorktree
+    }
+    if ($failure) { exit 1 }
+    Write-Host ("PASS preflight phase={0} json={1}" -f $Phase, $jsonPath)
+    exit 0
+}
+
+function Assert-Mp899LedgerState {
+    param(
+        [Parameter(Mandatory)]$Data,
+        [ValidateSet('pre', 'post', 'final')][string]$Phase
+    )
+    $errors = @()
+    if ($null -eq $Data) { $errors += 'snapshot_missing' }
+    if ($Phase -eq 'pre') {
+        if ([int64]$Data.count -ne 631) { $errors += "count=$($Data.count)" }
+        if ([int64]$Data.common -ne 607) { $errors += "common=$($Data.common)" }
+        if ([int64]$Data.on_disk_count -ne 607) { $errors += "on_disk_count=$($Data.on_disk_count)" }
+        if ([int64]$Data.legacy_count -ne 24) { $errors += "legacy_count=$($Data.legacy_count)" }
+        if ([int64]$Data.pending -ne 196) { $errors += "pending=$($Data.pending)" }
+        if ($Data.pending_zero) { $errors += 'pending_zero=true' }
+        if ($Data.has_781) { $errors += 'has_781=true' }
+        if ($Data.max_version -ne '606_chat_message_context_task_index') { $errors += "max=$($Data.max_version)" }
+    } elseif ($Phase -eq 'post') {
+        if ([int64]$Data.count -ne 827) { $errors += "count=$($Data.count)" }
+        if ([int64]$Data.common -ne 803) { $errors += "common=$($Data.common)" }
+        if ([int64]$Data.on_disk_count -ne 803) { $errors += "on_disk_count=$($Data.on_disk_count)" }
+        if ([int64]$Data.legacy_count -ne 24) { $errors += "legacy_count=$($Data.legacy_count)" }
+        if ([int64]$Data.pending -ne 0) { $errors += "pending=$($Data.pending)" }
+        if (-not $Data.pending_zero) { $errors += 'pending_zero=false' }
+        if (-not $Data.has_781) { $errors += 'has_781=false' }
+        if ($Data.max_version -ne '785_chat_message_context_task_index') { $errors += "max=$($Data.max_version)" }
+    } else {
+        if ([int64]$Data.count -ne 24) { $errors += "count=$($Data.count)" }
+        if ([int64]$Data.common -ne 0) { $errors += "common=$($Data.common)" }
+        if ([int64]$Data.on_disk_count -ne 0) { $errors += "on_disk_count=$($Data.on_disk_count)" }
+        if ([int64]$Data.legacy_count -ne 24) { $errors += "legacy_count=$($Data.legacy_count)" }
+    }
+    if ($errors.Count -ne 0) {
+        Write-Host ("FAIL ledger state phase={0}: {1}" -f $Phase, ($errors -join '; '))
+        exit 1
     }
 }
 
 function Invoke-Mp899Up {
-    param([Parameter(Mandatory)][string]$UpgradeWorktree, [Parameter(Mandatory)][string]$EvidenceDir)
+    param(
+        [Parameter(Mandatory)][string]$UpgradeWorktree,
+        [Parameter(Mandatory)][string]$EvidenceDir,
+        [Parameter(Mandatory)][string]$Stage,
+        [switch]$Again
+    )
     $target = Get-Mp899Target -Which Up
     [void](Assert-Mp899Worktree -UpgradeWorktree $UpgradeWorktree)
-    $result = Invoke-Mp899Migrate -UpgradeWorktree $UpgradeWorktree -Direction 'up' -Dsn $target.RawDsn
-    Write-Host ("UP exit={0} timed_out={1} up_lines={2} skip_lines={3}" -f $result.ExitCode, $result.TimedOut, (Get-Mp899UpLineCount $result.StdOut), (Get-Mp899SkipLineCount $result.StdOut))
-    if ($result.ExitCode -ne 0) { exit $result.ExitCode }
-    exit 0
+    $harness = Install-Mp899TestHarness -UpgradeWorktree $UpgradeWorktree
+    try {
+        $beforeJson = Join-Path $EvidenceDir "ledger-$Stage-before.json"
+        $afterJson = Join-Path $EvidenceDir "ledger-$Stage-after.json"
+        $envBase = @{
+            'MP880_CLONE_OK' = '1'
+            'MP880_TEST_DATABASE_URL' = $target.RawDsn
+            'MP899_LEDGER_DSN_ENV' = 'MP880_TEST_DATABASE_URL'
+            'PGOPTIONS' = $null
+            'PGSERVICE' = $null
+            'PGSERVICEFILE' = $null
+        }
+        $beforeEnv = $envBase.Clone()
+        $beforeEnv['MP899_LEDGER_JSON'] = $beforeJson
+        $before = Invoke-Mp899GoTestJson -UpgradeWorktree $UpgradeWorktree -TestName 'TestMP899LedgerSnapshot' -EnvMap $beforeEnv
+        if ($before.ExitCode -ne 0 -or -not $before.Pass -or $before.Skip -ne 0) {
+            Fail-Mp899 50 "up pre-snapshot failed (stage=$Stage)"
+        }
+        $beforeData = [System.IO.File]::ReadAllText($beforeJson, $script:Utf8NoBom) | ConvertFrom-Json
+        if ($Again) {
+            Assert-Mp899LedgerState -Data $beforeData -Phase 'post'
+        } else {
+            Assert-Mp899LedgerState -Data $beforeData -Phase 'pre'
+        }
+
+        $result = Invoke-Mp899Migrate -UpgradeWorktree $UpgradeWorktree -Direction 'up' -Dsn $target.RawDsn -Stage $Stage
+        $upLines = Get-Mp899UpLineCount $result.StdOut
+        $skipLines = Get-Mp899SkipLineCount $result.StdOut
+        Write-Host ("UP stage={0} exit={1} timed_out={2} up_lines={3} skip_lines={4}" -f $Stage, $result.ExitCode, $result.TimedOut, $upLines, $skipLines)
+        if ($result.ExitCode -ne 0) { Fail-Mp899 51 "up failed (stage=$Stage)" }
+        if ($Again) {
+            if ($upLines -ne 0 -or $skipLines -ne 803) {
+                Fail-Mp899 52 "up-again expected 0 up / 803 skip, got $upLines/$skipLines"
+            }
+        } else {
+            if ($upLines -ne 196 -or $skipLines -ne 607) {
+                Fail-Mp899 53 "up expected 196 up / 607 skip, got $upLines/$skipLines"
+            }
+        }
+
+        $afterEnv = $envBase.Clone()
+        $afterEnv['MP899_LEDGER_JSON'] = $afterJson
+        $after = Invoke-Mp899GoTestJson -UpgradeWorktree $UpgradeWorktree -TestName 'TestMP899LedgerSnapshot' -EnvMap $afterEnv
+        if ($after.ExitCode -ne 0 -or -not $after.Pass -or $after.Skip -ne 0) {
+            Fail-Mp899 54 "up post-snapshot failed (stage=$Stage)"
+        }
+        $afterData = [System.IO.File]::ReadAllText($afterJson, $script:Utf8NoBom) | ConvertFrom-Json
+        Assert-Mp899LedgerState -Data $afterData -Phase 'post'
+        if ($Again -and [int64]$beforeData.count -ne [int64]$afterData.count) {
+            Fail-Mp899 55 "up-again changed ledger count: $($beforeData.count) -> $($afterData.count)"
+        }
+        exit 0
+    } finally {
+        Remove-Mp899TestHarness -UpgradeWorktree $UpgradeWorktree
+    }
 }
 
 function Invoke-Mp899Down {
@@ -876,7 +1095,7 @@ function Invoke-Mp899Down {
         $pre = Invoke-Mp899GoTestJson -UpgradeWorktree $UpgradeWorktree -TestName 'TestMP899LedgerSnapshot' -EnvMap $preEnv
         if ($pre.ExitCode -ne 0 -or -not $pre.Pass -or $pre.Skip -ne 0) { Fail-Mp899 41 'down pre-up ledger snapshot failed' }
 
-        $up = Invoke-Mp899Migrate -UpgradeWorktree $UpgradeWorktree -Direction 'up' -Dsn $downTarget.RawDsn
+        $up = Invoke-Mp899Migrate -UpgradeWorktree $UpgradeWorktree -Direction 'up' -Dsn $downTarget.RawDsn -Stage 'down-preup'
         if ($up.ExitCode -ne 0) { Fail-Mp899 42 ('down clone pre-up failed: ' + $up.StdErr) }
         $postEnv = $envBase.Clone()
         $postEnv['MP899_LEDGER_JSON'] = $postJson
@@ -884,12 +1103,13 @@ function Invoke-Mp899Down {
         if ($post.ExitCode -ne 0 -or -not $post.Pass -or $post.Skip -ne 0) { Fail-Mp899 43 'down post-up ledger snapshot failed' }
         $preData = [System.IO.File]::ReadAllText($preJson, $script:Utf8NoBom) | ConvertFrom-Json
         $postData = [System.IO.File]::ReadAllText($postJson, $script:Utf8NoBom) | ConvertFrom-Json
-        if (-not $postData.pending_zero -or -not $postData.has_781 -or
-            ([int64]$postData.count - [int64]$preData.count) -ne 196) {
+        Assert-Mp899LedgerState -Data $preData -Phase 'pre'
+        Assert-Mp899LedgerState -Data $postData -Phase 'post'
+        if (([int64]$postData.count - [int64]$preData.count) -ne 196) {
             Fail-Mp899 44 'down clone did not reach the expected 803 state after up'
         }
 
-        $down = Invoke-Mp899Migrate -UpgradeWorktree $UpgradeWorktree -Direction 'down' -Dsn $downTarget.RawDsn
+        $down = Invoke-Mp899Migrate -UpgradeWorktree $UpgradeWorktree -Direction 'down' -Dsn $downTarget.RawDsn -Stage 'down-primary'
         $downLines = @(($down.StdOut -split "`n") | Where-Object { $_ -match '^\s+(down|skip)\s+' }).Count
         $downCompleted = ($down.ExitCode -eq 0 -and $downLines -eq 803)
         $finalEnv = $envBase.Clone()
@@ -899,9 +1119,7 @@ function Invoke-Mp899Down {
         $finalData = [System.IO.File]::ReadAllText($finalJson, $script:Utf8NoBom) | ConvertFrom-Json
         Write-Host ("DOWN exit={0} down_completed={1} on_disk={2} legacy={3}" -f $down.ExitCode, $downCompleted, $finalData.on_disk_count, $finalData.legacy_count)
         if ($downCompleted) {
-            if ([int64]$finalData.on_disk_count -ne 0 -or [int64]$finalData.legacy_count -ne 24) {
-                Fail-Mp899 46 'down completed but ledger did not match baseline-on_disk'
-            }
+            Assert-Mp899LedgerState -Data $finalData -Phase 'final'
         }
         exit 0
     } finally {
@@ -952,7 +1170,7 @@ switch ($Mode) {
     'Inventory' { Invoke-Mp899Preflight -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Phase 'inventory' }
     'Verify' { Invoke-Mp899Preflight -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Phase 'post' }
     'Test' { Invoke-Mp899TestList -UpgradeWorktree $UpgradeWorktree -TestSource $TestSource -EvidenceDir $EvidenceDir }
-    'Up' { Invoke-Mp899Up -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir }
-    'UpAgain' { Invoke-Mp899Up -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir }
+    'Up' { Invoke-Mp899Up -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Stage 'up-primary' }
+    'UpAgain' { Invoke-Mp899Up -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Stage 'up-again-primary' -Again }
     'Down' { Invoke-Mp899Down -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -TestSource $TestSource }
 }
