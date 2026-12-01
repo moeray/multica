@@ -10,6 +10,7 @@ param(
         'Test',
         'Provision',
         'Recover',
+        'Restore',
         'CleanupClones',
         'Up',
         'UpAgain',
@@ -34,6 +35,7 @@ param(
     [string]$RepoRoot,
     [string]$BaselineJson,
     [switch]$AllowGuard,
+    [switch]$RestoreOnlyUp,
     [switch]$ExecuteCleanup,
     [string[]]$CleanupDatabaseNames,
     [switch]$NoGoGate
@@ -1146,7 +1148,7 @@ function Invoke-Mp899StaticSelfTest {
         $failures++
         Write-Host 'FAIL PG17 LOCALE fixture'
     }
-    $icuFixture = "CREATE DATABASE multica WITH TEMPLATE = template0 ENCODING = 'UTF8' LOCALE = 'en-US' LOCALE_PROVIDER = 'icu';"
+    $icuFixture = "CREATE DATABASE multica WITH TEMPLATE = template0 ENCODING = 'UTF8' ICU_LOCALE = 'en-US' LOCALE_PROVIDER = 'icu';"
     $icuInfo = Get-Mp899DatabaseLocaleInfo -SchemaText $icuFixture
     if (-not $icuInfo.Ok -or $icuInfo.Provider -ne 'icu') {
         $failures++
@@ -1222,6 +1224,28 @@ function Invoke-Mp899StaticSelfTest {
             Write-Host ("FAIL approval case errors={0}" -f ($got -join ','))
         }
     }
+    $platformJson = @(
+        [pscustomobject]@{ id = 'platform-comment-1'; author_id = '70965e4d-2761-4e77-928a-6370061cb3ee'; created_at = '2026-12-02T00:01:00Z'; content = 'not an approval' },
+        [pscustomobject]@{ id = 'platform-comment-2'; author_id = '70965e4d-2761-4e77-928a-6370061cb3ee'; created_at = '2026-12-02T00:02:00Z'; content = $approvalBody }
+    ) | ConvertTo-Json -Depth 4
+    $platformComment = Get-Mp899CommentFromJson -RawJson $platformJson -CommentId 'platform-comment-2'
+    if ($null -eq $platformComment -or $platformComment.body -ne $approvalBody) {
+        $failures++
+        Write-Host 'FAIL platform comment JSON fixture'
+    } else {
+        $platformApproval = [pscustomobject]@{
+            id = 'platform-comment-2'
+            issue_id = '01a22daf-8a2f-7637-927d-69484ffd453a'
+            author_id = $platformComment.author_id
+            created_at = $platformComment.created_at
+            body = $platformComment.body
+            body_sha256 = (Get-Mp899Sha256Text $platformComment.body)
+        }
+        if (@(Test-Mp899ApprovalDocument -Approval $platformApproval -DryRun $dryRun -Names @('multica_mp880', 'multica_mp880_replay')).Count -ne 0) {
+            $failures++
+            Write-Host 'FAIL platform approval fixture'
+        }
+    }
     $syntheticBefore = @(
         [pscustomobject]@{ datname = 'clone'; sessions = 10; numbackends = 2; stats_reset = '2026-01-01T00:00:00Z' },
         [pscustomobject]@{ datname = 'multica'; sessions = 5; numbackends = 1; stats_reset = '2026-01-01T00:00:00Z' }
@@ -1244,7 +1268,7 @@ function Invoke-Mp899StaticSelfTest {
         if (Test-Path -LiteralPath $beforePath) { Remove-Item -LiteralPath $beforePath -Force }
         if (Test-Path -LiteralPath $afterPath) { Remove-Item -LiteralPath $afterPath -Force }
     }
-    Write-Host ("SUMMARY accept={0} reject={1} clone_ok={2} suffix={3} exact={4} admin={5} prod={6} endpoint={7} env={8} monitor_env={9} approval={10} redaction={11} log_file={12} locale={13} stats_reset={14} failures={15}" -f $accept.Count, $reject.Count, $cloneOkCases.Count, $suffixCases.Count, $exactCases.Count, 1, 1, $endpointCases.Count, 1, 1, $approvalCases.Count, 1, 1, 2, 1, $failures)
+    Write-Host ("SUMMARY accept={0} reject={1} clone_ok={2} suffix={3} exact={4} admin={5} prod={6} endpoint={7} env={8} monitor_env={9} approval={10} platform_json={11} platform_approval={12} redaction={13} log_file={14} locale={15} stats_reset={16} failures={17}" -f $accept.Count, $reject.Count, $cloneOkCases.Count, $suffixCases.Count, $exactCases.Count, 1, 1, $endpointCases.Count, 1, 1, $approvalCases.Count, 1, 1, 1, 1, 2, 1, $failures)
     if ($failures -ne 0) { exit 1 }
     exit 0
 }
@@ -1606,7 +1630,8 @@ function Invoke-Mp899Inventory {
     $targetKey = $targetName.ToLowerInvariant()
     $target = Get-Mp899Target -Which $targetName
     $harness = Install-Mp899TestHarness -UpgradeWorktree $UpgradeWorktree
-    $jsonPath = Join-Path $EvidenceDir ("inventory-$targetKey-$Phase.json")
+    $outputPhase = if ($Phase -eq 'down') { 'post' } else { $Phase }
+    $jsonPath = Join-Path $EvidenceDir ("inventory-$targetKey-$outputPhase.json")
     $baselinePath = Join-Path $EvidenceDir ("inventory-$targetKey-pre.json")
     if ($Phase -in @('post', 'down') -and -not (Test-Path -LiteralPath $baselinePath)) {
         Fail-Mp899 $script:ProvisionInvalidExit "inventory baseline missing: $baselinePath"
@@ -1630,7 +1655,7 @@ function Invoke-Mp899Inventory {
         }
         if ($Phase -in @('post', 'down')) { $envMap['MP899_INVENTORY_BASELINE'] = $baselinePath }
         $result = Invoke-Mp899GoTestJson -UpgradeWorktree $UpgradeWorktree -TestName 'TestMP899Inventory' -EnvMap $envMap
-        Write-Mp899Log -Name ("inventory-$targetKey-$Phase-test.log") -Text ($result.StdOut + "`n" + $result.StdErr)
+        Write-Mp899Log -Name ("inventory-$targetKey-$outputPhase-test.log") -Text ($result.StdOut + "`n" + $result.StdErr)
         if ($result.ExitCode -ne 0 -or -not $result.Pass -or $result.Skip -ne 0) {
             Write-Host ("FAIL inventory target={0} phase={1} exit={2} pass={3} skip={4}" -f $targetName, $Phase, $result.ExitCode, $result.Pass, $result.Skip)
             $failure = $true
@@ -1886,12 +1911,26 @@ function Test-Mp899ApprovalDocument {
     return $errors
 }
 
+function Get-Mp899CommentFromJson {
+    param([Parameter(Mandatory)][string]$RawJson, [Parameter(Mandatory)][string]$CommentId)
+    $parsed = $RawJson | ConvertFrom-Json
+    $comments = @($parsed)
+    $comment = $comments | Where-Object { $_.id -eq $CommentId } | Select-Object -First 1
+    if ($null -eq $comment) { return $null }
+    $body = if ($comment.content) { $comment.content } elseif ($comment.body) { $comment.body } else { '' }
+    return [pscustomobject]@{
+        id = $comment.id
+        author_id = $comment.author_id
+        created_at = $comment.created_at
+        body = $body
+    }
+}
+
 function Get-Mp899PlatformComment {
     param([Parameter(Mandatory)][string]$CommentId)
     $raw = (& multica issue comment list '01a22daf-8a2f-7637-927d-69484ffd453a' --compact --output json 2>$null) -join "`n"
     if ($LASTEXITCODE -ne 0) { Fail-Mp899 $script:ApprovalInvalidExit 'platform comment read failed' }
-    $comments = @($raw | ConvertFrom-Json)
-    $comment = $comments | Where-Object { $_.id -eq $CommentId } | Select-Object -First 1
+    $comment = Get-Mp899CommentFromJson -RawJson $raw -CommentId $CommentId
     if ($null -eq $comment) { Fail-Mp899 $script:ApprovalInvalidExit 'approval comment not found on platform' }
     return $comment
 }
@@ -1945,7 +1984,15 @@ function Invoke-Mp899CleanupClones {
         Fail-Mp899 $script:ApprovalInvalidExit 'MP880_ALLOW_CLONE_DROP=1 is required'
     }
     if (-not $DropApprovalCommentId) { Fail-Mp899 $script:ApprovalInvalidExit '-DropApprovalCommentId is required' }
-    [void](Test-Mp899DropApproval -CommentId $DropApprovalCommentId -DryRun $dryRun -Names $names)
+    $approval = Test-Mp899DropApproval -CommentId $DropApprovalCommentId -DryRun $dryRun -Names $names
+    Write-Mp899Log -Name 'cleanup-approval.json' -Text (@{
+        id = $approval.id
+        author_id = $approval.author_id
+        created_at = $approval.created_at
+        body_sha256 = $approval.body_sha256
+        databases = $names
+        token = ('APPROVE DROP ' + ((@($names) | Sort-Object) -join ' '))
+    } | ConvertTo-Json)
     foreach ($name in $names) {
         $r = Invoke-Mp899PgTool -Tool 'dropdb.exe' -Dsn $admin.RawDsn -Purpose 'pg_admin' -Database '' -NoDatabase -ExtraArgs @('--if-exists', $name)
         if ($r.ExitCode -ne 0) { Fail-Mp899 $script:ProvisionInvalidExit "dropdb failed for $name" }
@@ -1961,12 +2008,16 @@ function Get-Mp899DatabaseLocaleInfo {
     $encodingMatch = [regex]::Match($SchemaText, "ENCODING\s*=\s*'([^']+)'")
     if (-not $encodingMatch.Success) { return $result }
     $providerMatch = [regex]::Match($SchemaText, "LOCALE_PROVIDER\s*=\s*'([^']+)'")
+    $icuLocaleMatch = [regex]::Match($SchemaText, "ICU_LOCALE\s*=\s*'([^']+)'")
     $localeMatch = [regex]::Match($SchemaText, "LOCALE\s*=\s*'([^']+)'")
     $collateMatch = [regex]::Match($SchemaText, "LC_COLLATE\s*=\s*'([^']+)'")
     $ctypeMatch = [regex]::Match($SchemaText, "LC_CTYPE\s*=\s*'([^']+)'")
     $result.Encoding = $encodingMatch.Groups[1].Value
     if ($providerMatch.Success) { $result.Provider = $providerMatch.Groups[1].Value }
-    if ($localeMatch.Success) {
+    if ($result.Provider -eq 'icu' -and $icuLocaleMatch.Success) {
+        $result.Collate = $icuLocaleMatch.Groups[1].Value
+        $result.CType = $icuLocaleMatch.Groups[1].Value
+    } elseif ($localeMatch.Success) {
         $result.Collate = $localeMatch.Groups[1].Value
         $result.CType = $localeMatch.Groups[1].Value
     } elseif ($collateMatch.Success -and $ctypeMatch.Success) {
@@ -1980,7 +2031,7 @@ function Get-Mp899DatabaseLocaleInfo {
 }
 
 function Invoke-Mp899Provision {
-    param([Parameter(Mandatory)][string]$UpgradeWorktree, [Parameter(Mandatory)][string]$EvidenceDir, [switch]$NoExit)
+    param([Parameter(Mandatory)][string]$UpgradeWorktree, [Parameter(Mandatory)][string]$EvidenceDir, [switch]$NoExit, [switch]$RestoreOnlyUp)
     [void](Assert-Mp899Worktree -UpgradeWorktree $UpgradeWorktree)
     $prod = Get-Mp899ProdTarget
     $admin = Get-Mp899AdminTarget
@@ -1992,11 +2043,14 @@ function Invoke-Mp899Provision {
     if ($recover -and -not (Test-Path -LiteralPath $RestoreFromDump)) {
         Fail-Mp899 $script:ProvisionInvalidExit 'restore dump not found'
     }
-    if ($recover) {
+    if ($recover -and -not $RestoreOnlyUp) {
         if ((Resolve-Mp899TargetName) -ne 'Down') { Fail-Mp899 $script:ProvisionInvalidExit 'Provision recover requires -Target Down' }
         if (-not (Test-Path -LiteralPath (Join-Path $EvidenceDir 'preflight-down-pre.json'))) {
             Fail-Mp899 $script:ProvisionInvalidExit 'Provision recover requires preflight-down-pre.json'
         }
+    }
+    if ($RestoreOnlyUp -and (Resolve-Mp899TargetName) -ne 'Up') {
+        Fail-Mp899 $script:ProvisionInvalidExit 'Restore up requires -Target Up'
     }
     $dump = if ($recover) { (Resolve-Path $RestoreFromDump).Path } else { Join-Path $EvidenceDir 'prod.dump' }
     $toc = Join-Path $EvidenceDir 'prod.toc'
@@ -2064,15 +2118,17 @@ function Invoke-Mp899Provision {
             locale_provider = $localeProvider
         } | ConvertTo-Json)
     } else {
+        $recoverTargetName = if ($RestoreOnlyUp) { $up.Database } else { $down.Database }
+        $recoverEndpoint = if ($RestoreOnlyUp) { $up.Endpoint } else { $down.Endpoint }
         Write-Mp899Log -Name 'recover-provenance.json' -Text (@{
             dump = $dump
             dump_sha256 = $dumpHash
             source_provenance = $provenance
-            target = $down.Database
-            endpoint = $down.Endpoint
+            target = $recoverTargetName
+            endpoint = $recoverEndpoint
         } | ConvertTo-Json)
     }
-    $createNames = if ($recover) { @($down.Database) } else { @($up.Database, $down.Database) }
+    $createNames = if ($RestoreOnlyUp) { @($up.Database) } elseif ($recover) { @($down.Database) } else { @($up.Database, $down.Database) }
     foreach ($name in $createNames) {
         $sql = "SELECT 1 FROM pg_database WHERE datname='$name'"
         $exists = Invoke-Mp899PgTool -Tool 'psql.exe' -Dsn $admin.RawDsn -Purpose 'pg_admin' -Database 'postgres' -ExtraArgs @('-tAc', $sql)
@@ -2080,7 +2136,7 @@ function Invoke-Mp899Provision {
         if (($exists.StdOut.Trim() -eq '1')) {
             if (-not $recover) { Fail-Mp899 $script:ProvisionInvalidExit "$name already exists; drop requires approval" }
             Invoke-Mp899CleanupClones -DatabaseNames @($name) -NoExit | Out-Null
-            Invoke-Mp899CleanupClones -Execute -DatabaseNames @($name) -NoExit | Out-Null
+            Fail-Mp899 22 "CLEANUP_REQUIRED: run -Mode CleanupClones -ExecuteCleanup -CleanupDatabaseNames $name -DropApprovalCommentId <id>, then rerun Recover"
         }
         $createArgs = if ($localeProvider -eq 'icu') {
             @('-T', 'template0', '-E', $encoding, '--locale-provider=icu', '--icu-locale', $collate, $name)
@@ -2091,7 +2147,7 @@ function Invoke-Mp899Provision {
             -ExtraArgs $createArgs
         if ($create.ExitCode -ne 0) { Fail-Mp899 $script:ProvisionInvalidExit "createdb failed for $name" }
     }
-    $restoreTargets = if ($recover) { @($down) } else { @($up, $down) }
+    $restoreTargets = if ($RestoreOnlyUp) { @($up) } elseif ($recover) { @($down) } else { @($up, $down) }
     foreach ($target in $restoreTargets) {
         $restore = Invoke-Mp899PgTool -Tool 'pg_restore.exe' -Dsn $target.RawDsn -Purpose 'pg_restore' -Database $target.Database `
             -ExtraArgs @('--no-owner', '--no-privileges', '--single-transaction', '--exit-on-error', $dump)
@@ -2116,7 +2172,7 @@ if ($Mode -ne 'StaticSelfTest') {
     if (-not $ProdSslRootCert) {
         $ProdSslRootCert = [Environment]::GetEnvironmentVariable('MP880_PROD_SSLROOTCERT')
     }
-    $artifactModes = @('Preflight', 'Snapshot', 'Inventory', 'Verify', 'Test', 'Provision', 'Recover', 'Up', 'UpAgain', 'Down', 'NegativeGate')
+    $artifactModes = @('Preflight', 'Snapshot', 'Inventory', 'Verify', 'Test', 'Provision', 'Recover', 'Restore', 'Up', 'UpAgain', 'Down', 'NegativeGate')
     if (-not $NoGoGate -and $Mode -in $artifactModes -and -not $ArtifactSha) {
         Fail-Mp899 2 '-ArtifactSha is required for DB execution modes'
     }
@@ -2197,12 +2253,19 @@ switch ($Mode) {
     }
     'Recover' {
         if ([string]::IsNullOrWhiteSpace($RestoreFromDump)) { Fail-Mp899 $script:ProvisionInvalidExit 'Recover requires -RestoreFromDump' }
+        if (-not (Test-Path -LiteralPath $RestoreFromDump)) { Fail-Mp899 $script:ProvisionInvalidExit 'restore dump not found' }
         $recoverTarget = Resolve-Mp899TargetName
         if ($recoverTarget -ne 'Down') { Fail-Mp899 2 'Recover requires -Target Down' }
         $baseline = Join-Path $EvidenceDir 'preflight-down-pre.json'
         if (-not (Test-Path -LiteralPath $baseline)) { Fail-Mp899 $script:ProvisionInvalidExit 'Recover requires preflight-down-pre.json' }
         Invoke-Mp899Provision -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -NoExit
         Invoke-Mp899Preflight -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Phase 'pre' -BaselineJson $baseline -ResultName 'preflight-down-recover.json'
+    }
+    'Restore' {
+        if ([string]::IsNullOrWhiteSpace($RestoreFromDump)) { Fail-Mp899 $script:ProvisionInvalidExit 'Restore requires -RestoreFromDump' }
+        if (-not (Test-Path -LiteralPath $RestoreFromDump)) { Fail-Mp899 $script:ProvisionInvalidExit 'restore dump not found' }
+        if ((Resolve-Mp899TargetName) -ne 'Up') { Fail-Mp899 2 'Restore requires -Target Up' }
+        Invoke-Mp899Provision -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -RestoreOnlyUp
     }
     'CleanupClones' { Invoke-Mp899CleanupClones -Execute:$ExecuteCleanup -DatabaseNames $CleanupDatabaseNames }
     'Test' { Invoke-Mp899TestList -UpgradeWorktree $UpgradeWorktree -TestSource $TestSource -EvidenceDir $EvidenceDir }
