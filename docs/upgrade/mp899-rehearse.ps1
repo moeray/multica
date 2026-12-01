@@ -910,8 +910,10 @@ function Invoke-Mp899Down {
 }
 
 if ($Mode -ne 'StaticSelfTest') {
-    if (-not $UpgradeWorktree) { Fail-Mp899 2 '-UpgradeWorktree is required' }
-    if (-not (Test-Path -LiteralPath $UpgradeWorktree)) { Fail-Mp899 3 "upgrade worktree not found: $UpgradeWorktree" }
+    if (-not $NoGoGate) {
+        if (-not $UpgradeWorktree) { Fail-Mp899 2 '-UpgradeWorktree is required' }
+        if (-not (Test-Path -LiteralPath $UpgradeWorktree)) { Fail-Mp899 3 "upgrade worktree not found: $UpgradeWorktree" }
+    }
     if (-not $EvidenceDir) { $EvidenceDir = New-Mp899EvidenceDir }
     $devIdentity = Get-Mp899DevIdentity
     Write-Mp899Log -Name 'dev-identity.json' -Text ($devIdentity | ConvertTo-Json -Depth 3)
