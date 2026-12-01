@@ -362,7 +362,7 @@ function Get-Mp899DsnConnInfo {
         SslMode = ''
         ConnectTimeout = ''
         Endpoint = ''
-        Raw = $Raw
+        RawDsn = $Raw
     }
     if ([string]::IsNullOrWhiteSpace($Raw)) { $result.Reason = 'empty'; return $result }
     try { $u = [uri]$Raw } catch { $result.Reason = 'uri'; return $result }
