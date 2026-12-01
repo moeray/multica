@@ -1888,7 +1888,7 @@ function Test-Mp899ApprovalDocument {
 
 function Get-Mp899PlatformComment {
     param([Parameter(Mandatory)][string]$CommentId)
-    $raw = & multica issue comment list '01a22daf-8a2f-7637-927d-69484ffd453a' --compact --output json 2>$null
+    $raw = (& multica issue comment list '01a22daf-8a2f-7637-927d-69484ffd453a' --compact --output json 2>$null) -join "`n"
     if ($LASTEXITCODE -ne 0) { Fail-Mp899 $script:ApprovalInvalidExit 'platform comment read failed' }
     $comments = @($raw | ConvertFrom-Json)
     $comment = $comments | Where-Object { $_.id -eq $CommentId } | Select-Object -First 1
