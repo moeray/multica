@@ -2032,7 +2032,7 @@ function Get-Mp899DatabaseLocaleInfo {
 }
 
 function Invoke-Mp899Provision {
-    param([Parameter(Mandatory)][string]$UpgradeWorktree, [Parameter(Mandatory)][string]$EvidenceDir, [switch]$NoExit, [switch]$RestoreOnlyUp)
+    param([Parameter(Mandatory)][string]$UpgradeWorktree, [Parameter(Mandatory)][string]$EvidenceDir, [switch]$NoExit, [switch]$RestoreOnlyUp, [switch]$RestoreOnlyDown)
     [void](Assert-Mp899Worktree -UpgradeWorktree $UpgradeWorktree)
     $prod = Get-Mp899ProdTarget
     $admin = Get-Mp899AdminTarget
