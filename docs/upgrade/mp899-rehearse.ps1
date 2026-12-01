@@ -36,6 +36,7 @@ param(
     [string]$BaselineJson,
     [switch]$AllowGuard,
     [switch]$RestoreOnlyUp,
+    [switch]$RestoreOnlyDown,
     [switch]$ExecuteCleanup,
     [string[]]$CleanupDatabaseNames,
     [switch]$NoGoGate
@@ -2043,7 +2044,7 @@ function Invoke-Mp899Provision {
     if ($recover -and -not (Test-Path -LiteralPath $RestoreFromDump)) {
         Fail-Mp899 $script:ProvisionInvalidExit 'restore dump not found'
     }
-    if ($recover -and -not $RestoreOnlyUp) {
+    if ($recover -and -not $RestoreOnlyUp -and -not $RestoreOnlyDown) {
         if ((Resolve-Mp899TargetName) -ne 'Down') { Fail-Mp899 $script:ProvisionInvalidExit 'Provision recover requires -Target Down' }
         if (-not (Test-Path -LiteralPath (Join-Path $EvidenceDir 'preflight-down-pre.json'))) {
             Fail-Mp899 $script:ProvisionInvalidExit 'Provision recover requires preflight-down-pre.json'
@@ -2051,6 +2052,9 @@ function Invoke-Mp899Provision {
     }
     if ($RestoreOnlyUp -and (Resolve-Mp899TargetName) -ne 'Up') {
         Fail-Mp899 $script:ProvisionInvalidExit 'Restore up requires -Target Up'
+    }
+    if ($RestoreOnlyDown -and (Resolve-Mp899TargetName) -ne 'Down') {
+        Fail-Mp899 $script:ProvisionInvalidExit 'Restore down requires -Target Down'
     }
     $dump = if ($recover) { (Resolve-Path $RestoreFromDump).Path } else { Join-Path $EvidenceDir 'prod.dump' }
     $toc = Join-Path $EvidenceDir 'prod.toc'
@@ -2118,8 +2122,8 @@ function Invoke-Mp899Provision {
             locale_provider = $localeProvider
         } | ConvertTo-Json)
     } else {
-        $recoverTargetName = if ($RestoreOnlyUp) { $up.Database } else { $down.Database }
-        $recoverEndpoint = if ($RestoreOnlyUp) { $up.Endpoint } else { $down.Endpoint }
+        $recoverTargetName = if ($RestoreOnlyUp) { $up.Database } elseif ($RestoreOnlyDown) { $down.Database } else { $down.Database }
+        $recoverEndpoint = if ($RestoreOnlyUp) { $up.Endpoint } elseif ($RestoreOnlyDown) { $down.Endpoint } else { $down.Endpoint }
         Write-Mp899Log -Name 'recover-provenance.json' -Text (@{
             dump = $dump
             dump_sha256 = $dumpHash
@@ -2128,7 +2132,7 @@ function Invoke-Mp899Provision {
             endpoint = $recoverEndpoint
         } | ConvertTo-Json)
     }
-    $createNames = if ($RestoreOnlyUp) { @($up.Database) } elseif ($recover) { @($down.Database) } else { @($up.Database, $down.Database) }
+    $createNames = if ($RestoreOnlyUp) { @($up.Database) } elseif ($RestoreOnlyDown) { @($down.Database) } elseif ($recover) { @($down.Database) } else { @($up.Database, $down.Database) }
     foreach ($name in $createNames) {
         $sql = "SELECT 1 FROM pg_database WHERE datname='$name'"
         $exists = Invoke-Mp899PgTool -Tool 'psql.exe' -Dsn $admin.RawDsn -Purpose 'pg_admin' -Database 'postgres' -ExtraArgs @('-tAc', $sql)
@@ -2136,7 +2140,7 @@ function Invoke-Mp899Provision {
         if (($exists.StdOut.Trim() -eq '1')) {
             if (-not $recover) { Fail-Mp899 $script:ProvisionInvalidExit "$name already exists; drop requires approval" }
             Invoke-Mp899CleanupClones -DatabaseNames @($name) -NoExit | Out-Null
-            Fail-Mp899 22 "CLEANUP_REQUIRED: run -Mode CleanupClones -ExecuteCleanup -CleanupDatabaseNames $name -DropApprovalCommentId <id>, then rerun Recover"
+            Fail-Mp899 22 "CLEANUP_REQUIRED: run -Mode CleanupClones -ExecuteCleanup -CleanupDatabaseNames $name -DropApprovalCommentId <id>, then rerun the same mode (Recover/Restore)"
         }
         $createArgs = if ($localeProvider -eq 'icu') {
             @('-T', 'template0', '-E', $encoding, '--locale-provider=icu', '--icu-locale', $collate, $name)
@@ -2147,7 +2151,7 @@ function Invoke-Mp899Provision {
             -ExtraArgs $createArgs
         if ($create.ExitCode -ne 0) { Fail-Mp899 $script:ProvisionInvalidExit "createdb failed for $name" }
     }
-    $restoreTargets = if ($RestoreOnlyUp) { @($up) } elseif ($recover) { @($down) } else { @($up, $down) }
+    $restoreTargets = if ($RestoreOnlyUp) { @($up) } elseif ($RestoreOnlyDown) { @($down) } elseif ($recover) { @($down) } else { @($up, $down) }
     foreach ($target in $restoreTargets) {
         $restore = Invoke-Mp899PgTool -Tool 'pg_restore.exe' -Dsn $target.RawDsn -Purpose 'pg_restore' -Database $target.Database `
             -ExtraArgs @('--no-owner', '--no-privileges', '--single-transaction', '--exit-on-error', $dump)
@@ -2155,8 +2159,8 @@ function Invoke-Mp899Provision {
     }
     Write-Mp899Log -Name 'clone-retained.json' -Text (@{
         clone_retained = $true
-        up = $up.Database
-        down = $down.Database
+        up = if ($RestoreOnlyDown) { $null } else { $up.Database }
+        down = if ($RestoreOnlyUp) { $null } else { $down.Database }
     } | ConvertTo-Json)
     Write-Host 'PROVISION_OK'
     if ($NoExit) { return }
@@ -2262,10 +2266,14 @@ switch ($Mode) {
         Invoke-Mp899Preflight -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -Phase 'pre' -BaselineJson $baseline -ResultName 'preflight-down-recover.json'
     }
     'Restore' {
-        if ((Resolve-Mp899TargetName) -ne 'Up') { Fail-Mp899 2 'Restore requires -Target Up' }
+        $restoreTarget = Resolve-Mp899TargetName
         if ([string]::IsNullOrWhiteSpace($RestoreFromDump)) { Fail-Mp899 $script:ProvisionInvalidExit 'Restore requires -RestoreFromDump' }
         if (-not (Test-Path -LiteralPath $RestoreFromDump)) { Fail-Mp899 $script:ProvisionInvalidExit 'restore dump not found' }
-        Invoke-Mp899Provision -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -RestoreOnlyUp
+        if ($restoreTarget -eq 'Up') {
+            Invoke-Mp899Provision -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -RestoreOnlyUp
+        } else {
+            Invoke-Mp899Provision -UpgradeWorktree $UpgradeWorktree -EvidenceDir $EvidenceDir -RestoreOnlyDown
+        }
     }
     'CleanupClones' { Invoke-Mp899CleanupClones -Execute:$ExecuteCleanup -DatabaseNames $CleanupDatabaseNames }
     'Test' { Invoke-Mp899TestList -UpgradeWorktree $UpgradeWorktree -TestSource $TestSource -EvidenceDir $EvidenceDir }
