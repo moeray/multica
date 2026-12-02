@@ -735,7 +735,7 @@ var reviewDedupeV2Index = reviewDedupeIndexRequirement{
 
 // reviewDedupeIndexUsable fails closed: the relation must be a valid, ready,
 // live, unique, single-column btree partial index on the expected table, with
-// the exact key column and predicate, in the current schema. A same-named
+// the exact key column and predicate (modulo deterministic outer parentheses and whitespace), in the current schema. A same-named
 // non-unique or drifted index is not usable.
 func reviewDedupeIndexUsable(ctx context.Context, conn *pgxpool.Conn, req reviewDedupeIndexRequirement) (bool, error) {
 	var shapeOK bool
