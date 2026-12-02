@@ -738,7 +738,8 @@ var reviewDedupeV2Index = reviewDedupeIndexRequirement{
 // the exact key column and predicate, in the current schema. A same-named
 // non-unique or drifted index is not usable.
 func reviewDedupeIndexUsable(ctx context.Context, conn *pgxpool.Conn, req reviewDedupeIndexRequirement) (bool, error) {
-	var usable bool
+	var shapeOK bool
+	var actualPredicate string
 	err := conn.QueryRow(ctx, `
 		SELECT COALESCE((
 			SELECT
@@ -753,7 +754,6 @@ func reviewDedupeIndexUsable(ctx context.Context, conn *pgxpool.Conn, req review
 				AND pg_get_indexdef(i.indexrelid, 1, false) = $3
 				AND am.amname = 'btree'
 				AND i.indpred IS NOT NULL
-				AND regexp_replace(pg_get_expr(i.indpred, i.indrelid), '\s+', ' ', 'g') = $4
 				AND idx.relnamespace = current_schema()::regnamespace
 				AND tbl.relnamespace = current_schema()::regnamespace
 			FROM pg_class idx
@@ -761,12 +761,60 @@ func reviewDedupeIndexUsable(ctx context.Context, conn *pgxpool.Conn, req review
 			JOIN pg_class tbl ON tbl.oid = i.indrelid
 			JOIN pg_am am ON am.oid = idx.relam
 			WHERE idx.oid = to_regclass($1)
-		), false)
-	`, req.IndexRegclass, req.TableRegclass, req.KeyColumn, req.Predicate).Scan(&usable)
+		), false) AS shape_ok,
+		COALESCE((
+			SELECT regexp_replace(pg_get_expr(i.indpred, i.indrelid), '\s+', ' ', 'g')
+			FROM pg_class idx
+			JOIN pg_index i ON i.indexrelid = idx.oid
+			WHERE idx.oid = to_regclass($1) AND i.indpred IS NOT NULL
+		), '') AS actual_predicate
+	`, req.IndexRegclass, req.TableRegclass, req.KeyColumn).Scan(&shapeOK, &actualPredicate)
 	if err != nil {
 		return false, fmt.Errorf("inspect review dedupe index %s: %w", req.IndexRegclass, err)
 	}
-	return usable, nil
+	if !shapeOK {
+		return false, nil
+	}
+	return reviewDedupePredicateMatches(actualPredicate, req.Predicate), nil
+}
+
+func reviewDedupePredicateMatches(actual, expected string) bool {
+	normalizedExpected := normalizeReviewPredicate(expected)
+	normalizedActual := normalizeReviewPredicate(actual)
+	if normalizedActual == normalizedExpected {
+		return true
+	}
+	inner, ok := stripBalancedOuterParentheses(normalizedActual)
+	return ok && normalizeReviewPredicate(inner) == normalizedExpected
+}
+
+func normalizeReviewPredicate(value string) string {
+	return strings.Join(strings.Fields(value), " ")
+}
+
+func stripBalancedOuterParentheses(value string) (string, bool) {
+	if len(value) < 2 || value[0] != '(' || value[len(value)-1] != ')' {
+		return "", false
+	}
+	depth := 0
+	for offset, r := range value {
+		switch r {
+		case '(':
+			depth++
+		case ')':
+			depth--
+			if depth == 0 && offset != len(value)-1 {
+				return "", false
+			}
+			if depth < 0 {
+				return "", false
+			}
+		}
+	}
+	if depth != 0 {
+		return "", false
+	}
+	return value[1 : len(value)-1], true
 }
 
 // whenReviewDedupeBackfillAlreadyApplied implements the 779 condition.
