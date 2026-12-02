@@ -15,7 +15,7 @@ func TestReviewDedupePredicateMatches(t *testing.T) {
 		{name: "collapsed whitespace", actual: "  (dedupe_key   IS NOT NULL)   AND\n(status = ANY (ARRAY['queued'::text, 'deferred'::text, 'dispatched'::text, 'running'::text, 'waiting_local_directory'::text]))  ", expected: expected, want: true},
 		{name: "postgres outer parentheses and whitespace", actual: " ( " + expected + " ) ", expected: expected, want: true},
 		{name: "added status", actual: "(" + expected[:len(expected)-1] + ", 'done'::text]))", expected: expected, want: false},
-		{name: "removed status", actual: "(" + expected[:len(expected)-1] + ")", expected: expected, want: false},
+		{name: "removed status", actual: "(dedupe_key IS NOT NULL) AND (status = ANY (ARRAY['queued'::text, 'deferred'::text, 'dispatched'::text, 'running'::text]))", expected: expected, want: false},
 		{name: "changed cast", actual: "(" + expected[:len(expected)-1] + "::text]))", expected: expected, want: false},
 		{name: "wrong key column", actual: "(other_key IS NOT NULL) AND (status = ANY (ARRAY['queued'::text, 'deferred'::text, 'dispatched'::text, 'running'::text, 'waiting_local_directory'::text]))", expected: expected, want: false},
 		{name: "internal parentheses changed", actual: "((dedupe_key IS NOT NULL) AND (status = ANY (ARRAY['queued'::text, 'deferred'::text, 'dispatched'::text, 'running'::text, 'waiting_local_directory'::text]))) AND (true)", expected: expected, want: false},
