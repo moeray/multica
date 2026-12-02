@@ -504,7 +504,7 @@ func (h *Handler) UploadFile(w http.ResponseWriter, r *http.Request) {
 			ContentType:  contentType,
 			SizeBytes:    sizeBytes,
 		}
-		if dimensions, ok, err := imagemetadata.ReadDimensionsFrom(file, maxImageMetadataBytes); err != nil {
+		if dimensions, ok, err := imagemetadata.ReadImageDimensionsFrom(file, contentType, maxImageMetadataBytes); err != nil {
 			slog.Error("failed to read image metadata", "error", err)
 			writeError(w, http.StatusInternalServerError, "failed to read file")
 			return
